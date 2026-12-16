@@ -17,6 +17,8 @@
 #define __USE_GNU 1
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 
 /* ------------------------------------------------ guest machine state */
 #ifdef RECOMP_CPU_STRUCT
@@ -93,6 +95,57 @@ void tm_status(const char *fmt, ...) {
     if (tm_status_sink) tm_status_sink(buf);
 }
 
+/* Diagnostics: the last host shims called, dumped at a crash with the guest esp before and after
+ * each call (the lock-free fast ones are only seen with BSR_DIAG_SHIMS=1, see ac_jit_resolve_host_shim). */
+#define TM_SHIM_RING 16384
+static struct { uintptr_t fn; uint32_t ret, a0, a1, a2, tid, esp0, esp1; } g_shim_ring[TM_SHIM_RING];
+static unsigned g_shim_ring_i;
+/* BSR_DIAG_RET=<lo>-<hi> (hex): the shim calls returning into that guest range are logged as they end */
+static uint32_t g_range_lo = 1, g_range_hi = 0;
+static void range_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *rr = getenv("BSR_DIAG_RET");
+    if (!rr) return;
+    g_range_lo = (uint32_t)strtoul(rr, NULL, 16);
+    const char *dash = strchr(rr, '-');
+    g_range_hi = dash ? (uint32_t)strtoul(dash + 1, NULL, 16) : g_range_lo;
+}
+/* Each thread takes 64 entries at a time: one shared counter and neighbouring entries written by
+ * several threads cost the Flash thread a tenth of its time in cache line transfers. */
+static unsigned shim_ring_note(uintptr_t fn) {
+    static __thread unsigned t_ring;
+    if (!(t_ring & 63u)) t_ring = __atomic_fetch_add(&g_shim_ring_i, 64u, __ATOMIC_RELAXED);
+    unsigned k = t_ring++ % TM_SHIM_RING;
+    uint32_t sp = g_esp;
+    g_shim_ring[k].esp0 = sp;
+    g_shim_ring[k].esp1 = 0;
+    g_shim_ring[k].fn = fn;
+    g_shim_ring[k].ret = sp ? rd32(sp) : 0;
+    g_shim_ring[k].a0 = sp ? rd32(sp + 4) : 0;
+    g_shim_ring[k].a1 = sp ? rd32(sp + 8) : 0;
+    g_shim_ring[k].a2 = sp ? rd32(sp + 12) : 0;
+    g_shim_ring[k].tid = tm_thread_id();
+    range_init();
+    if (g_shim_ring[k].ret >= g_range_lo && g_shim_ring[k].ret < g_range_hi)
+        return k | 0x80000000u;
+    return k;
+}
+static inline void shim_ring_done(unsigned k) {
+    if (k & 0x80000000u) {
+        extern const char *tm_shim_key_for_fn(uintptr_t fn);
+        k &= 0x7FFFFFFFu;
+        g_shim_ring[k].esp1 = g_esp;
+        const char *key = tm_shim_key_for_fn(g_shim_ring[k].fn);
+        TM_ERR("shim into range: %s ret %08X args %08X %08X %08X esp %08X->%08X (popped %d)", key ? key : "?",
+               g_shim_ring[k].ret, g_shim_ring[k].a0, g_shim_ring[k].a1, g_shim_ring[k].a2,
+               g_shim_ring[k].esp0, g_shim_ring[k].esp1, (int)(g_shim_ring[k].esp1 - g_shim_ring[k].esp0));
+        return;
+    }
+    g_shim_ring[k].esp1 = g_esp;
+}
+
 void tm_dump_state(const char *why) {
     if (!tm_cpu_bound()) { TM_ERR("==== %s on a host thread without guest state ====", why); return; }
     TM_ERR("==== guest state (%s) thread %u ====", why, tm_thread_id());
@@ -109,6 +162,41 @@ void tm_dump_state(const char *why) {
         if (++shown % 4 == 0 || n > 700) { TM_ERR("icall ring:%s", line); n = 0; line[0] = 0; }
     }
     if (n) TM_ERR("icall ring:%s", line);
+    {
+        extern const char *tm_shim_key_for_fn(uintptr_t fn);
+        unsigned top = g_shim_ring_i, me = tm_thread_id(), shown = 0;
+        unsigned skipped = 0;
+        for (unsigned i = 1; i <= TM_SHIM_RING && i <= top && shown < 160; i++) {
+            unsigned k = (top - i) % TM_SHIM_RING;
+            if (g_shim_ring[k].tid != me) continue;
+            const char *key = tm_shim_key_for_fn(g_shim_ring[k].fn);
+            /* the heap and lock calls that flood the ring, when they popped what they should */
+            int d = g_shim_ring[k].esp1 ? (int)(g_shim_ring[k].esp1 - g_shim_ring[k].esp0) : -1;
+            if (key && i > 8 && ((strstr(key, "_aligned_") && d == 4) || (strstr(key, "CriticalSection") && d == 8)
+                                 || ((strstr(key, "!malloc") || strstr(key, "!free") || strstr(key, "!realloc")) && d == 4)
+                                 || ((strstr(key, "!Heap") || strstr(key, "!Tls") || strstr(key, "!Fls")) && d >= 8))) { skipped++; continue; }
+            shown++;
+            TM_ERR("last shim -%u: %s ret %08X args %08X %08X %08X esp %08X->%08X (popped %d)", i, key ? key : "?",
+                   g_shim_ring[k].ret, g_shim_ring[k].a0, g_shim_ring[k].a1, g_shim_ring[k].a2,
+                   g_shim_ring[k].esp0, g_shim_ring[k].esp1,
+                   d);
+        }
+        TM_ERR("last shims: %u heap/lock calls with the expected pop not shown", skipped);
+    }
+    if (g_esp) {
+        /* Return addresses into the image or a lifted module among the next 1024 stack dwords
+         * (frame-pointer-less functions leave no ebp chain). */
+        int found = 0;
+        n = 0;
+        for (int i = 0; i < 1024 && found < 40; i++) {
+            uint32_t v = rd32(g_esp + 4 * i);
+            int code = (v > g_image.image_base && v < g_image.image_base + g_image.size_of_image) || tm_loaded_module_for_addr(v);
+            if (!code) continue;
+            n += snprintf(line + n, sizeof line - n, " +%X:%08X", 4 * i, v);
+            if (++found % 8 == 0) { TM_ERR("stack scan:%s", line); n = 0; line[0] = 0; }
+        }
+        if (n) TM_ERR("stack scan:%s", line);
+    }
     if (g_esp) {
         n = 0;
         for (int i = 0; i < 16; i++) n += snprintf(line + n, sizeof line - n, " %08X", rd32(g_esp + 4 * i));
@@ -227,6 +315,12 @@ const tm_lifted_module tm_lifted_modules[] = {
     { "bink2w32.dll",    0x18000000u, bk2_recomp_dispatch_table,  &bk2_recomp_dispatch_count },
     { "fmodex.dll",      0x18800000u, fmod_recomp_dispatch_table, &fmod_recomp_dispatch_count },
     { "amd_ags_x86.dll", 0x19000000u, ags_recomp_dispatch_table,  &ags_recomp_dispatch_count },
+    /* GOG build of BioshockHD.exe (Visual C++ 2012): the C++ library of the game's compiler,
+     * copied by the user next to the exe from a Visual C++ 2012 x86 runtime, and GOG's own
+     * Steam API wrapper (Galaxy calls are stubbed in bsi_shims.c). Absent on the Steam build:
+     * load_module then just warns that the file is not in the game directory. */
+    { "msvcp110.dll",    0x19400000u, NULL, NULL },
+    { "common.dll",      0x19800000u, NULL, NULL },
     { NULL, 0, NULL, NULL }
 };
 
@@ -290,7 +384,7 @@ recomp_func_t recomp_lookup(uint32_t va) {
 
 /* Manual overrides: host replacements for specific guest functions (native shims). */
 #define TM_MAX_OVERRIDES 256
-static struct { uint32_t va; tm_shim_fn fn; } g_overrides[TM_MAX_OVERRIDES];
+static struct { uint32_t va; tm_shim_fn fn; int lockfree; } g_overrides[TM_MAX_OVERRIDES];
 static int g_override_count;
 /* Every indirect call asks whether its target is overridden; a 4096-bit filter over the
    override addresses answers "no" without scanning the list (2-3 % of the main thread). */
@@ -303,6 +397,16 @@ void tm_add_override(uint32_t va, tm_shim_fn fn) {
         extern void ac_ic_cache_clear(void);
         ac_ic_cache_clear();
     }
+}
+/* Same, for a function that touches no runtime state and needs no machine lock (lazy JIT only). */
+void tm_add_override_lockfree(uint32_t va, tm_shim_fn fn) {
+    int i = g_override_count;
+    tm_add_override(va, fn);
+    if (g_override_count > i) g_overrides[i].lockfree = 1;
+}
+static int override_is_lockfree(uint32_t va) {
+    for (int i = 0; i < g_override_count; i++) if (g_overrides[i].va == va) return g_overrides[i].lockfree;
+    return 0;
 }
 recomp_shim_t recomp_lookup_manual(uint32_t va) {
     for (int i = 0; i < g_override_count; i++) if (g_overrides[i].va == va) return g_overrides[i].fn;
@@ -589,6 +693,8 @@ typedef struct tm_waiter {
     const void *const *keys;      /* sync waits: what the thread waits for; none = any wake */
     int nkeys;
     int granted;                  /* machine lock: ownership was handed to this waiter */
+    const void *pulsed;           /* sync waits: the event whose PulseEvent or SetEvent released this waiter */
+    int wait_all;                 /* sync waits: WaitForMultipleObjects(all), never released by one event alone */
 } tm_waiter;
 static __thread tm_waiter t_waiter;
 static __thread char t_waiter_init;
@@ -600,6 +706,38 @@ static tm_waiter *waiter_self(void) {
         t_waiter_init = 1;
     }
     return &t_waiter;
+}
+
+/* Parallel JIT: the machine lock only guards the shims, held for a microsecond or so at a time, thousands of
+ * times per frame by the render thread. With a plain mutex every meeting of two threads put one to sleep and
+ * cost the other a wake-up system call (7 % of the render thread). Wait a moment first, sleep only then.
+ * g_spin_state: 0 free, 1 held, 2 held and somebody may sleep. BSR_NO_SPIN_LOCK=1 gives the mutex back. */
+static int g_spin_state;
+static int spin_on(void) {
+    static int v = -1;
+    if (__builtin_expect(v < 0, 0)) { const char *e = getenv("BSR_NO_SPIN_LOCK"); v = !(e && *e && strcmp(e, "0")); }
+    return v;
+}
+static inline void spin_pause(void) {
+#ifdef __aarch64__
+    __asm__ volatile("isb" ::: "memory");         /* a few dozen cycles; `yield` does nothing on these cores */
+#endif
+}
+static void spin_lock(void) {
+    int s = 0;
+    if (__atomic_compare_exchange_n(&g_spin_state, &s, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    for (int i = 0; i < 200; i++) {
+        spin_pause();
+        if (__atomic_load_n(&g_spin_state, __ATOMIC_RELAXED)) continue;
+        s = 0;
+        if (__atomic_compare_exchange_n(&g_spin_state, &s, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+    while (__atomic_exchange_n(&g_spin_state, 2, __ATOMIC_ACQUIRE))
+        syscall(SYS_futex, &g_spin_state, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
+}
+static void spin_unlock(void) {
+    if (__atomic_exchange_n(&g_spin_state, 0, __ATOMIC_RELEASE) == 2)
+        syscall(SYS_futex, &g_spin_state, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 
 static pthread_mutex_t g_mach_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -624,7 +762,7 @@ void tm_machine_lock(void) {
     if (t_holds) tm_fatal("machine lock re-entered");
 #ifdef AC_LAZY_JIT
     if (tm_parallel_jit_enabled()) {
-        pthread_mutex_lock(&g_mach_mu);
+        if (spin_on()) spin_lock(); else pthread_mutex_lock(&g_mach_mu);
         t_holds = 1;
         return;
     }
@@ -649,7 +787,7 @@ void tm_machine_unlock(void) {
     t_holds = 0;
 #ifdef AC_LAZY_JIT
     if (tm_parallel_jit_enabled()) {
-        pthread_mutex_unlock(&g_mach_mu);
+        if (spin_on()) spin_unlock(); else pthread_mutex_unlock(&g_mach_mu);
         return;
     }
 #endif
@@ -677,8 +815,10 @@ int tm_parallel_jit_enabled(void) {
 
 void ac_jit_invoke_shim(tm_shim_fn fn) {
     int held = t_holds;
+    unsigned k = shim_ring_note((uintptr_t)fn);
     if (!held) tm_machine_lock();
     fn();
+    shim_ring_done(k);
     if (!held) tm_machine_unlock();
 }
 
@@ -700,6 +840,11 @@ __attribute__((constructor)) static void tm_core_ctor(void) { recomp_yield_hook 
 
 /* ------------------------------------------------ host -> guest calls */
 #ifdef AC_LAZY_JIT
+static int diag_all_shims(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("BSR_DIAG_SHIMS"); v = e && *e == '1'; }
+    return v;
+}
 int ac_jit_resolve_host_shim(uint32_t va, uintptr_t *out_shim, uint32_t *out_export_va) {
     if (__builtin_expect(tm_log_level >= TM_LOG_TRACE, 0)) return 0;
     if (__builtin_expect(g_override_count != 0, 0) &&
@@ -708,7 +853,7 @@ int ac_jit_resolve_host_shim(uint32_t va, uintptr_t *out_shim, uint32_t *out_exp
         if (m) {
             *out_shim = (uintptr_t)m;
             *out_export_va = 0;
-            return 1;
+            return override_is_lockfree(va) ? 3 : 1;
         }
     }
     if (va >= TM_SHIM_BASE) {
@@ -719,6 +864,15 @@ int ac_jit_resolve_host_shim(uint32_t va, uintptr_t *out_shim, uint32_t *out_exp
         if ((kind == 1 || kind == 3) && fn) {
             *out_shim = (uintptr_t)fn;
             *out_export_va = 0;
+            if (kind == 3 && diag_all_shims()) {
+                /* BSR_DIAG_SHIMS=1: the lock-free shims go through ac_jit_invoke_shim too, so that the
+                 * crash dump sees them, except those that block (they must not hold the machine lock). */
+                const char *key = tm_import_name(va), *nm = key ? strchr(key, '!') : NULL;
+                nm = nm ? nm + 1 : "";
+                int blocks = !strncmp(nm, "Wait", 4) || !strncmp(nm, "Sleep", 5) || !strncmp(nm, "EnterCriticalSection", 20)
+                    || !strcmp(nm, "SwitchToThread") || (key && (!strncmp(key, "com.", 4) || !strncmp(key, "d3d9bridge", 10)));
+                if (!blocks) return 1;
+            }
             return kind;
         } else if (kind == 2 && exp_va) {
             *out_shim = 0;
@@ -752,8 +906,10 @@ int ac_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va) {
         if (kind == 0) kind = tm_lookup_import_jit(va, &fn, &exp_va);
         if ((kind == 1 || kind == 3) && fn) {
             uint32_t ret_va = rd32(g_esp);
+            unsigned rk = shim_ring_note((uintptr_t)fn);
             if (kind == 3 || t_holds) fn();
             else { tm_machine_lock(); fn(); tm_machine_unlock(); }
+            shim_ring_done(rk);
             *next_va = ret_va;
             return 1;
         } else if (kind == 2 && exp_va) {
@@ -841,6 +997,24 @@ uint64_t tm_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* The same clock for the game's own time calls, which it makes thousands of times per frame: between two real
+ * readings (15 ms apart at most, per thread) the processor's counter gives the time since the last one. */
+uint64_t tm_now_ns_fast(void) {
+#ifdef __aarch64__
+    static __thread uint64_t t_c0, t_ns0, t_last;
+    static uint64_t freq;
+    uint64_t c, f = __atomic_load_n(&freq, __ATOMIC_RELAXED);
+    if (!f) { __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); __atomic_store_n(&freq, f, __ATOMIC_RELAXED); }
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(c) :: "memory");
+    if (f < 1000000 || !t_ns0 || c - t_c0 > f / 64) { t_ns0 = tm_now_ns(); t_c0 = c; }
+    uint64_t ns = t_ns0 + (c - t_c0) * 1000000000ull / (f ? f : 1);
+    if (ns < t_last) ns = t_last;                 /* never backwards across a new reading */
+    return t_last = ns;
+#else
+    return tm_now_ns();
+#endif
+}
+
 void tm_sync_lock(void) { pthread_mutex_lock(&g_sync_mu); }
 void tm_sync_unlock(void) { pthread_mutex_unlock(&g_sync_mu); }
 
@@ -873,13 +1047,46 @@ int tm_sync_wait_keys(const void *const *keys, int nkeys, uint32_t ms, uint64_t 
         ts.tv_sec = deadline / 1000000000ull; ts.tv_nsec = deadline % 1000000000ull;   /* tm_now_ns is CLOCK_MONOTONIC too */
     }
     tm_waiter *w = waiter_self();
-    w->keys = keys; w->nkeys = nkeys;
+    w->keys = keys; w->nkeys = nkeys; w->pulsed = NULL;
     w->next = g_sync_waiters; g_sync_waiters = w;
     int r = timed ? pthread_cond_timedwait(&w->cv, &g_sync_mu, &ts) : pthread_cond_wait(&w->cv, &g_sync_mu);
     for (tm_waiter **pp = &g_sync_waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
     return timed && r == ETIMEDOUT ? (tm_now_ns() < deadline) : 1;
 }
 int tm_sync_wait(uint32_t ms, uint64_t start_ns) { return tm_sync_wait_keys(NULL, 0, ms, start_ns); }
+/* Caller holds the sync mutex, after tm_sync_wait_keys: the event that released this
+ * thread with PulseEvent during that wait, or NULL. */
+const void *tm_sync_take_pulse(void) { tm_waiter *w = waiter_self(); const void *p = w->pulsed; w->pulsed = NULL; return p; }
+/* Caller holds the sync mutex, before tm_sync_wait_keys on kernel objects. */
+void tm_sync_set_wait_all(int all) { waiter_self()->wait_all = all; }
+
+/* SetEvent as Windows does it: the threads waiting at this instant are released by the call
+ * itself, whatever happens to the event afterwards. The game signals "texture update done" to
+ * its file streaming thread with Trigger() immediately followed by Reset(); as long as a
+ * release was only a flag that the waiter read once it ran, the reset nearly always came first
+ * and the waiter slept on, for up to 20 s with the streaming lock held: textures stayed
+ * blurred for most of a minute after a load. Manual reset: every waiter present is released
+ * and the event stays signaled. Auto reset: one waiter present takes the signal, and only
+ * when there is none does the event become signaled. TM_SYNC_LEGACY=1 keeps the old way. */
+void tm_event_set(tm_object *o) {
+    tm_sync_lock();
+    if (tm_sync_legacy < 0) { const char *e = getenv("TM_SYNC_LEGACY"); tm_sync_legacy = e && *e == '1'; }
+    if (tm_sync_legacy) { o->signaled = 1; tm_sync_wake(o); tm_sync_unlock(); return; }
+    tm_waiter *taker = NULL;
+    for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
+        if (w->pulsed || w->wait_all) continue;
+        int hit = 0;
+        for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == o;
+        if (!hit) continue;
+        w->pulsed = o;
+        taker = w;
+        if (!o->manual_reset) break;
+    }
+    if (o->manual_reset) { o->signaled = 1; tm_sync_wake(o); }
+    else if (taker) pthread_cond_signal(&taker->cv);
+    else { o->signaled = 1; tm_sync_wake(o); }
+    tm_sync_unlock();
+}
 
 /* ------------------------------------------------ handle table */
 #define TM_MAX_HANDLES 65536
@@ -1010,15 +1217,29 @@ int tm_u2w(const char *s, uint32_t wva, int cap_chars) {
     return n;
 }
 
-/* PulseEvent: release the current waiters, then leave the event non-signaled. Waiters
- * re-check after waking, so an auto-reset event lets one through and a manual-reset
- * event lets through whoever runs before the reset - the documented (unreliable)
- * semantics of PulseEvent. */
+/* PulseEvent: release the threads waiting on the event right now (all of them for a
+ * manual-reset event, one for an auto-reset event) and leave it non-signaled. The
+ * release is handed to each waiter directly. It used to be "signal, yield, reset",
+ * which a waiter on another core lost nearly every time (it woke after the reset and
+ * went back to sleep): the game's file streaming, woken through FEvent::Pulse, then
+ * only advanced when something else happened to wake it. */
 int tm_event_pulse(uint32_t h) {
     tm_object *o = tm_handle_get(h, TMO_EVENT);
     if (!o) { tm_set_last_error(6); return 0; }
-    tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock();
-    sched_yield();
-    tm_sync_lock(); o->signaled = 0; tm_sync_unlock();
+    int woke = 0;
+    tm_sync_lock();
+    for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
+        if (w->pulsed) continue;
+        int hit = 0;
+        for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == o;
+        if (!hit) continue;
+        w->pulsed = o;
+        woke++;
+        pthread_cond_signal(&w->cv);
+        if (!o->manual_reset) break;
+    }
+    o->signaled = 0;
+    tm_sync_unlock();
+    tm_eventlog("pulse", h, woke);   /* info: waiters woken */
     return 1;
 }

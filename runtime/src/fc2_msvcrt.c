@@ -21,6 +21,7 @@
 #include <utime.h>
 #include <pthread.h>
 #include <locale.h>
+#include <dirent.h>
 
 uint32_t tm_create_thread(uint32_t stack_size, uint32_t start, uint32_t param, uint32_t flags, uint32_t *tid_out);
 void     tm_exit_thread(uint32_t code) __attribute__((noreturn));
@@ -1882,6 +1883,256 @@ static void shim___sys_nerr(void) { RETC(g_sys_nerr_va); }
 #define CX(sym, fn) { "msvcr100.dll", sym, fn }, { "msvcr90.dll", sym, fn }, { "msvcr80.dll", sym, fn }
 #define U(dll, n) { dll, #n, shim_##n }
 #define UX(dll, sym, fn) { dll, sym, fn }
+/* ---------------------------------------------------------------- MSVCR110.dll (GOG BioshockHD.exe)
+ * The GOG build of the game is compiled with Visual C++ 2012: it imports MSVCR110/MSVCP110 where
+ * the Steam build imports the Visual C++ 2015 runtime. MSVCR110 names shared with MSVCR100 already
+ * resolve through the CRT fallback of the loader; these are the ones MSVCR100 does not have, plus
+ * the CRT internals that MSVCP110.dll (run by the JIT as a lifted module) imports. */
+static uint32_t k32_call(const char *name, int n, uint32_t a0, uint32_t a1, uint32_t a2,
+                         uint32_t a3, uint32_t a4, uint32_t a5) {
+    uint32_t fn = tm_proc_address("kernel32.dll", name);
+    if (!fn) { TM_WARN("msvcr110: kernel32!%s unavailable", name); return 0; }
+    uint32_t a[6] = { a0, a1, a2, a3, a4, a5 };
+    return tm_call_guest_v(fn, n, a);
+}
+static void shim_crt110_GetShowWindowMode(void) { RETC(10); /* SW_SHOWDEFAULT */ }
+static void shim_crt110_SetUnhandledExceptionFilter(void) { RETC(0); }
+static void shim_crt110_UnhandledException(void) {
+    TM_WARN("msvcr110!__crtUnhandledException(%08X) from %08X", ARG(0), g_cur_func);
+    RETC(0);
+}
+static void shim_crt110_TerminateProcess(void) {
+    tm_fatal("msvcr110!__crtTerminateProcess(%u) from %08X", ARG(0), g_cur_func);
+    RETC(0);
+}
+static void shim_crt110_IsPackagedApp(void) { RETC(0); }
+static void shim_crt110_CreateSymbolicLinkW(void) { RETC(0); }
+static void shim_crt110_InitializeCriticalSectionEx(void) {
+    RETC(k32_call("InitializeCriticalSectionEx", 3, ARG(0), ARG(1), ARG(2), 0, 0, 0));
+}
+static void shim_crt110_FlsAlloc(void)    { RETC(k32_call("FlsAlloc", 1, ARG(0), 0, 0, 0, 0, 0)); }
+static void shim_crt110_FlsFree(void)     { RETC(k32_call("FlsFree", 1, ARG(0), 0, 0, 0, 0, 0)); }
+static void shim_crt110_FlsGetValue(void) { RETC(k32_call("FlsGetValue", 1, ARG(0), 0, 0, 0, 0, 0)); }
+static void shim_crt110_FlsSetValue(void) { RETC(k32_call("FlsSetValue", 2, ARG(0), ARG(1), 0, 0, 0, 0)); }
+/* __crtLCMapStringW(LocaleName, flags, src, cchSrc, dst, cchDst) */
+static void shim_crt110_LCMapStringW(void) {
+    RETC(k32_call("LCMapStringW", 6, 0x400u, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5)));
+}
+/* __crtLCMapStringA(plocinfo, LocaleName, flags, src, cchSrc, dst, cchDst, code_page, bError) */
+static void shim_crt110_LCMapStringA(void) {
+    RETC(k32_call("LCMapStringA", 6, 0x400u, ARG(2), ARG(3), ARG(4), ARG(5), ARG(6)));
+}
+/* __crtCompareStringW(LocaleName, flags, s1, c1, s2, c2) */
+static void shim_crt110_CompareStringW(void) {
+    RETC(k32_call("CompareStringW", 6, 0x400u, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5)));
+}
+/* __crtCompareStringA(plocinfo, LocaleName, flags, s1, c1, s2, c2, code_page) */
+static void shim_crt110_CompareStringA(void) {
+    RETC(k32_call("CompareStringA", 6, 0x400u, ARG(2), ARG(3), ARG(4), ARG(5), ARG(6)));
+}
+/* __crtGetLocaleInfoEx(LocaleName, type, data, cch) */
+static void shim_crt110_GetLocaleInfoEx(void) {
+    RETC(k32_call("GetLocaleInfoEx", 4, ARG(0), ARG(1), ARG(2), ARG(3), 0, 0));
+}
+/* The "C" locale: code page 0, no locale names, one byte per character. */
+static void shim_crt110_lc_codepage(void) { RETC(0); }
+static void shim_crt110_lc_collate_cp(void) { RETC(0); }
+static void shim_crt110_mb_cur_max(void) { RETC(1); }
+static void shim_crt110_lc_locale_name(void) {
+    static uint32_t names = 0;
+    if (!names) { names = tm_galloc(6 * 4); memset(G2H(names), 0, 6 * 4); }
+    RETC(names);
+}
+/* __pctype_func: the classic "C" ctype table (_UPPER 1, _LOWER 2, _DIGIT 4, _SPACE 8, _PUNCT 0x10,
+ * _CONTROL 0x20, _BLANK 0x40, _HEX 0x80, alpha 0x100), indexable from -1 (EOF). */
+static void shim_crt110_pctype(void) {
+    static uint32_t tab = 0;
+    if (!tab) {
+        tab = tm_galloc(257 * 2);
+        wr16(tab, 0);
+        for (int c = 0; c < 256; c++) {
+            uint16_t v = 0;
+            if (c < 32 || c == 127) v = 0x20;
+            if (c >= 9 && c <= 13) v |= 0x08;
+            if (c == 9 || c == 32) v |= 0x40;
+            if (c == 32) v |= 0x08;
+            if ((c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)) v = 0x10;
+            if (c >= '0' && c <= '9') v = 0x84;
+            if (c >= 'A' && c <= 'Z') v = 0x101 | ((c <= 'F') ? 0x80 : 0);
+            if (c >= 'a' && c <= 'z') v = 0x102 | ((c <= 'f') ? 0x80 : 0);
+            wr16(tab + 2 + 2u * (uint32_t)c, v);
+        }
+    }
+    RETC(tab + 2);
+}
+static uint32_t crt110_heap_str(const char *s) {
+    size_t n = strlen(s) + 1;
+    uint32_t p = tm_heap_alloc(tm_heap_process(), 0, (uint32_t)n);
+    if (p) memcpy(G2H(p), s, n);
+    return p;
+}
+static uint32_t crt110_heap_wstr(const char *s) {
+    size_t n = strlen(s) + 1;
+    uint32_t p = tm_heap_alloc(tm_heap_process(), 0, (uint32_t)(2 * n));
+    if (p) for (size_t i = 0; i < n; i++) wr16(p + 2u * (uint32_t)i, (uint8_t)s[i]);
+    return p;
+}
+static const char k_crt110_days[] =
+    ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday";
+static const char k_crt110_months[] =
+    ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August"
+    ":Sep:September:Oct:October:Nov:November:Dec:December";
+static void shim_crt110_Getdays(void)    { RETC(crt110_heap_str(k_crt110_days)); }
+static void shim_crt110_Getmonths(void)  { RETC(crt110_heap_str(k_crt110_months)); }
+static void shim_crt110_W_Getdays(void)  { RETC(crt110_heap_wstr(k_crt110_days)); }
+static void shim_crt110_W_Getmonths(void){ RETC(crt110_heap_wstr(k_crt110_months)); }
+static void shim_crt110_wcsdup(void) {
+    uint32_t s = ARG(0);
+    if (!s) RETC(0);
+    uint32_t n = (uint32_t)tm_wcslen(s) + 1;
+    uint32_t p = tm_heap_alloc(tm_heap_process(), 0, 2 * n);
+    if (p) memcpy(G2H(p), G2H(s), 2 * n);
+    RETC(p);
+}
+static void shim_crt110_wcscmp(void) {
+    uint32_t a = ARG(0), b = ARG(1);
+    for (;; a += 2, b += 2) {
+        uint16_t x = rd16(a), y = rd16(b);
+        if (x != y) RETC(x < y ? (uint32_t)-1 : 1u);
+        if (!x) RETC(0);
+    }
+}
+static void shim_crt110_ret0(void) { RETC(0); }            /* _lock_file, _unlock_file, _statusfp, ... */
+static void shim_crt110_sqrt(void) { RETC_ST0(sqrt(arg_f64(0))); }
+static void shim_crt110_log(void)  { RETC_ST0(log(arg_f64(0))); }
+static void shim_crt110_j1(void)   { RETC_ST0(j1(arg_f64(0))); }
+static void shim_crt110_rand_s(void) {
+    if (ARG(0)) wr32(ARG(0), ((uint32_t)rand() << 16) ^ (uint32_t)rand());
+    RETC(0);
+}
+/* std::exception(const char *const &, int): keeps the pointer, no copy (dofree 0). */
+static void shim_crt110_exc_ctor_nocopy(void) {
+    uint32_t self = g_ecx, pstr = ARG(0);
+    wr32(self + 0, g_std_exc_vtable);
+    wr32(self + 4, pstr ? rd32(pstr) : 0);
+    wr32(self + 8, 0);
+    RET(self, 2);
+}
+/* std::bad_cast (same 12-byte layout as std::exception). */
+static void shim_crt110_bad_cast_ctor(void) {
+    uint32_t self = g_ecx, s = ARG(0);
+    wr32(self + 0, g_std_exc_vtable);
+    wr32(self + 4, s ? tm_gstrdup((const char *)G2H(s)) : 0);
+    wr32(self + 8, s ? 1 : 0);
+    RET(self, 1);
+}
+/* stdio of the GOG exe and of MSVCP110's basic_filebuf (its buffer pointers point into the guest
+ * FILE, which stays zero here, so every character goes through these calls). */
+static void shim_crt110_fgetc(void) { FILE *f = fp_from_guest(ARG(0)); RETC(f ? (uint32_t)fgetc(f) : (uint32_t)EOF); }
+static void shim_crt110_fgetwc(void) {
+    FILE *f = fp_from_guest(ARG(0));
+    if (!f) RETC(0xFFFFu);
+    int lo = fgetc(f); if (lo == EOF) RETC(0xFFFFu);
+    int hi = fgetc(f); if (hi == EOF) RETC(0xFFFFu);
+    RETC((uint32_t)(lo | (hi << 8)));
+}
+static void shim_crt110_fputwc(void) {
+    uint32_t c = ARG(0) & 0xFFFFu; FILE *f = fp_from_guest(ARG(1));
+    if (!f || fputc((int)(c & 0xFF), f) == EOF || fputc((int)(c >> 8), f) == EOF) RETC(0xFFFFu);
+    RETC(c);
+}
+static void shim_crt110_ungetwc(void) {
+    uint32_t c = ARG(0) & 0xFFFFu; FILE *f = fp_from_guest(ARG(1));
+    if (!f || c == 0xFFFFu || fseeko(f, -2, SEEK_CUR) != 0) RETC(0xFFFFu);
+    RETC(c);
+}
+static void shim_crt110_fseeki64(void) {
+    FILE *f = fp_from_guest(ARG(0));
+    int64_t off = (int64_t)((uint64_t)ARG(1) | ((uint64_t)ARG(2) << 32));
+    if (!f) RETC((uint32_t)-1);
+    RETC(fseeko(f, (off_t)off, (int)ARG(3)) == 0 ? 0 : (uint32_t)-1);
+}
+static void shim_crt110_fgetpos(void) {
+    FILE *f = fp_from_guest(ARG(0));
+    if (!f || !ARG(1)) RETC((uint32_t)-1);
+    int64_t p = (int64_t)ftello(f);
+    if (p < 0) RETC((uint32_t)-1);
+    memcpy(G2H(ARG(1)), &p, 8);
+    RETC(0);
+}
+static void shim_crt110_fsetpos(void) {
+    FILE *f = fp_from_guest(ARG(0));
+    if (!f || !ARG(1)) RETC((uint32_t)-1);
+    int64_t p; memcpy(&p, G2H(ARG(1)), 8);
+    RETC(fseeko(f, (off_t)p, SEEK_SET) == 0 ? 0 : (uint32_t)-1);
+}
+static void shim_crt110_wfopen(void) {
+    char path[2048], mode[32];
+    if (!ARG(0) || !ARG(1)) RETC(0);
+    tm_w2u(ARG(0), path, sizeof path);
+    tm_w2u(ARG(1), mode, sizeof mode);
+    RETC(fp_alloc(crt_fopen_impl(path, mode)));
+}
+/* _fstat32(fd, struct _stat32 *): dev 0, ino 4, mode 6, nlink 8, uid 10, gid 12, rdev 16,
+ * size 20, atime 24, mtime 28, ctime 32 (36 bytes). */
+static void shim_crt110_fstat32(void) {
+    int hfd = fd_get((int)ARG(0));
+    struct stat st;
+    if (hfd < 0 || fstat(hfd, &st) != 0) { set_crt_errno(errno); RETC((uint32_t)-1); }
+    uint32_t dst = ARG(1);
+    memset(G2H(dst), 0, 36);
+    uint16_t mode = S_ISDIR(st.st_mode) ? 0x4000 : 0x8000;
+    if (st.st_mode & 0444) mode |= 0x0100;
+    if (st.st_mode & 0222) mode |= 0x0080;
+    wr16(dst + 6, mode);
+    wr16(dst + 8, (uint16_t)st.st_nlink);
+    wr32(dst + 20, (uint32_t)st.st_size);
+    wr32(dst + 24, (uint32_t)st.st_atime);
+    wr32(dst + 28, (uint32_t)st.st_mtime);
+    wr32(dst + 32, (uint32_t)st.st_ctime);
+    RETC(0);
+}
+/* _findfirst32(spec, struct _finddata32_t *): attrib 0, time_create 4, time_access 8,
+ * time_write 12, size 16, name 20 (260). Only the first match: the exe imports neither
+ * _findnext32 nor _findclose, it only asks whether something exists. */
+static int crt110_wild_match(const char *p, const char *s) {
+    if (!*p) return !*s;
+    if (*p == '*') { for (;; s++) { if (crt110_wild_match(p + 1, s)) return 1; if (!*s) return 0; } }
+    if (!*s) return 0;
+    if (*p != '?' && tolower((unsigned char)*p) != tolower((unsigned char)*s)) return 0;
+    return crt110_wild_match(p + 1, s + 1);
+}
+static void shim_crt110_findfirst32(void) {
+    const char *spec = ARGS(0); uint32_t out = ARG(1);
+    if (!spec || !out) { set_crt_errno(EINVAL); RETC((uint32_t)-1); }
+    char host[2048]; tm_path_to_host(spec, host, sizeof host);
+    char dir[2048], pat[512], found[2048];
+    const char *slash = strrchr(host, '/');
+    if (slash) { snprintf(dir, sizeof dir, "%.*s", (int)(slash - host), host); snprintf(pat, sizeof pat, "%s", slash + 1); }
+    else { snprintf(dir, sizeof dir, "."); snprintf(pat, sizeof pat, "%s", host); }
+    found[0] = 0;
+    if (strpbrk(pat, "*?")) {
+        DIR *d = opendir(dir);
+        struct dirent *de;
+        while (d && (de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (crt110_wild_match(pat, de->d_name)) { snprintf(found, sizeof found, "%s/%s", dir, de->d_name); break; }
+        }
+        if (d) closedir(d);
+    } else snprintf(found, sizeof found, "%s", host);
+    struct stat st;
+    if (!found[0] || stat(found, &st) != 0) { set_crt_errno(ENOENT); RETC((uint32_t)-1); }
+    memset(G2H(out), 0, 20 + 260);
+    wr32(out + 0, S_ISDIR(st.st_mode) ? 0x10u : 0x20u);
+    wr32(out + 4, (uint32_t)st.st_ctime);
+    wr32(out + 8, (uint32_t)st.st_atime);
+    wr32(out + 12, (uint32_t)st.st_mtime);
+    wr32(out + 16, (uint32_t)st.st_size);
+    const char *base = strrchr(found, '/'); base = base ? base + 1 : found;
+    snprintf((char *)G2H(out + 20), 260, "%s", base);
+    RETC(0x5F000001u);
+}
+
 static const tm_shim_def msvcr80_shims[] = {
     CX("??0exception@std@@QAE@ABQBD@Z", shim_exc_ctor_str),
     CX("??0exception@std@@QAE@ABV01@@Z", shim_exc_ctor_copy),
@@ -2169,6 +2420,63 @@ static const tm_shim_def msvcr80_shims[] = {
     /* api-ms-win-crt-locale-l1-1-0.dll */
     U("api-ms-win-crt-locale-l1-1-0.dll", _configthreadlocale),
     U("api-ms-win-crt-locale-l1-1-0.dll", localeconv),
+    /* MSVCR110.dll: what MSVCR100 lacks (GOG build, Visual C++ 2012) */
+    UX("msvcr110.dll", "_wfopen", shim_crt110_wfopen),
+    UX("msvcr110.dll", "_wfsopen", shim_crt110_wfopen),
+    UX("msvcr110.dll", "__CxxFrameHandler", shim___CxxFrameHandler3),
+    UX("msvcr110.dll", "_findfirst32", shim_crt110_findfirst32),
+    UX("msvcr110.dll", "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", shim_crt110_ret0),
+    UX("msvcr110.dll", "_statusfp", shim_crt110_ret0),
+    UX("msvcr110.dll", "_fstat32", shim_crt110_fstat32),
+    UX("msvcr110.dll", "??1type_info@@UAE@XZ", shim_type_info_dtor),
+    UX("msvcr110.dll", "_calloc_crt", shim_calloc),
+    UX("msvcr110.dll", "_realloc_crt", shim_realloc),
+    UX("msvcr110.dll", "__crtGetShowWindowMode", shim_crt110_GetShowWindowMode),
+    UX("msvcr110.dll", "__crtSetUnhandledExceptionFilter", shim_crt110_SetUnhandledExceptionFilter),
+    UX("msvcr110.dll", "__crtUnhandledException", shim_crt110_UnhandledException),
+    UX("msvcr110.dll", "__crtTerminateProcess", shim_crt110_TerminateProcess),
+    UX("msvcr110.dll", "??1bad_cast@std@@UAE@XZ", shim_exc_dtor),
+    UX("msvcr110.dll", "??0bad_cast@std@@QAE@ABV01@@Z", shim_exc_ctor_copy),
+    UX("msvcr110.dll", "??0bad_cast@std@@QAE@PBD@Z", shim_crt110_bad_cast_ctor),
+    UX("msvcr110.dll", "??0exception@std@@QAE@ABQBDH@Z", shim_crt110_exc_ctor_nocopy),
+    UX("msvcr110.dll", "_lock_file", shim_crt110_ret0),
+    UX("msvcr110.dll", "_unlock_file", shim_crt110_ret0),
+    UX("msvcr110.dll", "_fseeki64", shim_crt110_fseeki64),
+    UX("msvcr110.dll", "fsetpos", shim_crt110_fsetpos),
+    UX("msvcr110.dll", "fgetpos", shim_crt110_fgetpos),
+    UX("msvcr110.dll", "fgetc", shim_crt110_fgetc),
+    UX("msvcr110.dll", "fgetwc", shim_crt110_fgetwc),
+    UX("msvcr110.dll", "fputwc", shim_crt110_fputwc),
+    UX("msvcr110.dll", "ungetwc", shim_crt110_ungetwc),
+    UX("msvcr110.dll", "_j1", shim_crt110_j1),
+    UX("msvcr110.dll", "wcscmp", shim_crt110_wcscmp),
+    UX("msvcr110.dll", "sqrt", shim_crt110_sqrt),
+    UX("msvcr110.dll", "log", shim_crt110_log),
+    UX("msvcr110.dll", "rand_s", shim_crt110_rand_s),
+    UX("msvcr110.dll", "_wcsdup", shim_crt110_wcsdup),
+    UX("msvcr110.dll", "__uncaught_exception", shim_crt110_ret0),
+    UX("msvcr110.dll", "?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z", shim_crt110_ret0),
+    UX("msvcr110.dll", "___lc_codepage_func", shim_crt110_lc_codepage),
+    UX("msvcr110.dll", "___lc_collate_cp_func", shim_crt110_lc_collate_cp),
+    UX("msvcr110.dll", "___lc_locale_name_func", shim_crt110_lc_locale_name),
+    UX("msvcr110.dll", "___mb_cur_max_func", shim_crt110_mb_cur_max),
+    UX("msvcr110.dll", "__pctype_func", shim_crt110_pctype),
+    UX("msvcr110.dll", "_Getdays", shim_crt110_Getdays),
+    UX("msvcr110.dll", "_Getmonths", shim_crt110_Getmonths),
+    UX("msvcr110.dll", "_W_Getdays", shim_crt110_W_Getdays),
+    UX("msvcr110.dll", "_W_Getmonths", shim_crt110_W_Getmonths),
+    UX("msvcr110.dll", "__crtLCMapStringA", shim_crt110_LCMapStringA),
+    UX("msvcr110.dll", "__crtLCMapStringW", shim_crt110_LCMapStringW),
+    UX("msvcr110.dll", "__crtCompareStringA", shim_crt110_CompareStringA),
+    UX("msvcr110.dll", "__crtCompareStringW", shim_crt110_CompareStringW),
+    UX("msvcr110.dll", "__crtGetLocaleInfoEx", shim_crt110_GetLocaleInfoEx),
+    UX("msvcr110.dll", "__crtInitializeCriticalSectionEx", shim_crt110_InitializeCriticalSectionEx),
+    UX("msvcr110.dll", "__crtFlsAlloc", shim_crt110_FlsAlloc),
+    UX("msvcr110.dll", "__crtFlsFree", shim_crt110_FlsFree),
+    UX("msvcr110.dll", "__crtFlsGetValue", shim_crt110_FlsGetValue),
+    UX("msvcr110.dll", "__crtFlsSetValue", shim_crt110_FlsSetValue),
+    UX("msvcr110.dll", "__crtIsPackagedApp", shim_crt110_IsPackagedApp),
+    UX("msvcr110.dll", "__crtCreateSymbolicLinkW", shim_crt110_CreateSymbolicLinkW),
 };
 #undef C
 #undef CX

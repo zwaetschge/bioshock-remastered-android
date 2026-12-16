@@ -28,6 +28,107 @@ use std::sync::OnceLock;
 const ALL_ARITH_FLAGS: u32 =
     RflagsBits::CF | RflagsBits::PF | RflagsBits::AF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
 
+/// Strong memory ordering for guest threads that run in parallel (`AC_JIT_STRONGMEM`).
+///
+/// x86 is TSO: the stores of one thread become visible to the others in program order, and its
+/// loads are never seen out of order. ARM64 promises neither. Lock-free x86 code relies on it,
+/// e.g. the Unreal Engine 3 render command ring buffer: the game thread writes a command, then
+/// publishes it by advancing the write pointer; the rendering thread reads the pointer, then the
+/// command. Without ordering the rendering thread can see the new pointer and a command whose
+/// vtable is still zero (crash at guest address 4 during start-up on a Snapdragon 8 Gen 2).
+///
+/// * 0: no barrier (the generated code of the original port).
+/// * 1: a full barrier (`dmb ish`) at the end of every guest basic block that stored an integer
+///      outside the stack, and before such a store when the previous one of the block went
+///      through another base register (another object).
+/// * 2: level 1, blocks that may have stored a float or a vector count too, and a barrier at
+///      every guest call and return, which also orders the loads of a callee after those of
+///      its caller (and the reverse).
+///
+/// These barriers are emitted as two consecutive `fence`s, which `relax_fences` turns into
+/// `dmb ishld; dmb ishst`: together they order everything but a store before a later load,
+/// which x86 does not order either, and cost a third less than `dmb ish`. `mfence` and the
+/// like stay single full barriers.
+///
+/// Functions in the relaxed range (`ac_jit_set_relaxed_range`) belong to a subsystem that runs
+/// on one thread at a time and is handed over through a lock or an event. They only get
+/// `dmb ishst` before their calls and returns, when they store to shared memory at all, so that
+/// a caller can still publish what they wrote.
+static STRONGMEM_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RELAXED_LO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RELAXED_HI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_relaxed_range(lo: u32, hi: u32) {
+    RELAXED_LO.store(lo, std::sync::atomic::Ordering::Relaxed);
+    RELAXED_HI.store(hi, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn is_relaxed(va: u32) -> bool {
+    va >= RELAXED_LO.load(std::sync::atomic::Ordering::Relaxed)
+        && va < RELAXED_HI.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const DMB_ISH: u32 = 0xD503_3BBF;
+const DMB_ISHLD: u32 = 0xD503_39BF;
+const DMB_ISHST: u32 = 0xD503_3ABF;
+const A64_NOP: u32 = 0xD503_201F;
+
+/// Rewrite each pair of consecutive full barriers (see `set_strongmem_level`).
+fn relax_fences(code: &mut [u8], relaxed: bool) {
+    let word = |c: &[u8], i: usize| u32::from_le_bytes(c[i..i + 4].try_into().unwrap());
+    let (first, second) = if relaxed { (DMB_ISHST, A64_NOP) } else { (DMB_ISHLD, DMB_ISHST) };
+    let mut i = 0;
+    while i + 8 <= code.len() {
+        if word(code, i) == DMB_ISH && word(code, i + 4) == DMB_ISH {
+            code[i..i + 4].copy_from_slice(&first.to_le_bytes());
+            code[i + 4..i + 8].copy_from_slice(&second.to_le_bytes());
+            i += 8;
+        } else {
+            i += 4;
+        }
+    }
+}
+
+static LIGHT: std::sync::RwLock<Vec<(u32, u32)>> = std::sync::RwLock::new(Vec::new());
+
+/// Guest functions in `[lo, hi)` keep only the store-store half of each barrier pair. Unlike the
+/// relaxed range this is applied when the code goes into memory, freshly translated or from the
+/// disk cache, so the cache stays the same with and without it.
+pub fn add_light_range(lo: u32, hi: u32) {
+    LIGHT.write().unwrap().push((lo, hi));
+}
+
+pub fn lighten_fences(va: u32, code: &mut [u8]) {
+    if !LIGHT.read().unwrap().iter().any(|&(lo, hi)| va >= lo && va < hi) {
+        return;
+    }
+    let mut i = 0;
+    while i + 8 <= code.len() {
+        if code[i..i + 4] == DMB_ISHLD.to_le_bytes() && code[i + 4..i + 8] == DMB_ISHST.to_le_bytes() {
+            code[i..i + 4].copy_from_slice(&DMB_ISHST.to_le_bytes());
+            code[i + 4..i + 8].copy_from_slice(&A64_NOP.to_le_bytes());
+            i += 8;
+        } else {
+            i += 4;
+        }
+    }
+}
+
+pub fn set_strongmem_level(level: u32) {
+    STRONGMEM_LEVEL.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+static CHECK_CALLEE_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Diagnostics: after every guest call, compare EBX/ESI/EDI/EBP with their values before it.
+pub fn set_check_callee_saved(on: bool) {
+    CHECK_CALLEE_SAVED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn strongmem_level() -> u32 {
+    STRONGMEM_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub struct CompiledCode {
     pub bytes: Vec<u8>,
@@ -509,6 +610,17 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) usage: FunctionUsage,
     pub(crate) entry_va: u32,
     pub(crate) is_thunk: bool,
+    /// Strong memory ordering (see `set_strongmem_level`): level, "this block stored to guest
+    /// memory outside the stack", base register of that last store and whether it still holds
+    /// the same value, "EBP is the frame pointer of this function".
+    pub(crate) sm_level: u32,
+    pub(crate) sm_pending: bool,
+    pub(crate) sm_last_base: Register,
+    pub(crate) sm_last_valid: bool,
+    pub(crate) sm_frame_ebp: bool,
+    /// The function is in the relaxed range; `sm_stores`: it stores outside its stack frame.
+    pub(crate) sm_relaxed: bool,
+    pub(crate) sm_stores: bool,
     helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     pub(crate) sig_call_guest: cranelift_codegen::ir::SigRef,
     pub(crate) sig_jit_fn: cranelift_codegen::ir::SigRef,
@@ -522,6 +634,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) sig_lock_rmw: cranelift_codegen::ir::SigRef,
     pub(crate) sig_u32_u32: cranelift_codegen::ir::SigRef,
     pub(crate) sig_unimpl: cranelift_codegen::ir::SigRef,
+    pub(crate) sig_callee_saved: cranelift_codegen::ir::SigRef,
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -726,7 +839,54 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     #[inline]
     pub(crate) fn write_gpr32(&mut self, idx: usize, v: Value) {
+        if self.sm_last_valid {
+            if let Some((bi, _, _)) = gpr_info(self.sm_last_base) {
+                if bi == idx {
+                    self.sm_last_valid = false;
+                }
+            }
+        }
         self.b.def_var(self.regs[idx], v);
+    }
+
+    /// Strong memory ordering: called before an integer store to guest memory.
+    fn sm_before_store(&mut self, ins: &Instruction) {
+        if self.sm_level == 0 || self.sm_relaxed {
+            return;
+        }
+        let base = ins.memory_base();
+        if base == Register::ESP || (base == Register::EBP && self.sm_frame_ebp) {
+            return;
+        }
+        let same_object = self.sm_last_valid && base != Register::None && base == self.sm_last_base;
+        if self.sm_pending && !same_object {
+            self.sm_fence();
+        }
+        self.sm_pending = true;
+        self.sm_last_base = base;
+        self.sm_last_valid = true;
+    }
+
+    fn sm_fence(&mut self) {
+        self.b.ins().fence();
+        self.b.ins().fence();
+    }
+
+    /// Strong memory ordering: called before a guest instruction that leaves the straight line
+    /// (branch, call, return) and at the end of a guest basic block.
+    fn sm_block_end(&mut self, always: bool) {
+        if self.sm_level == 0 {
+            return;
+        }
+        if self.sm_relaxed {
+            if always && self.sm_stores {
+                self.sm_fence();
+            }
+        } else if self.sm_pending || always {
+            self.sm_fence();
+        }
+        self.sm_pending = false;
+        self.sm_last_valid = false;
     }
 
     fn read_reg(&mut self, reg: Register) -> Value {
@@ -916,6 +1076,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         match ins.op_kind(op) {
             OpKind::Register => self.write_reg(ins.op_register(op), val),
             OpKind::Memory => {
+                self.sm_before_store(ins);
                 let ptr = self.mem_host_ptr(ins);
                 self.store_mem_sized(ptr, val, size);
             }
@@ -1413,8 +1574,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Ok(false)
             }
             Mnemonic::Pushfd | Mnemonic::Pushf => {
+                // The ID flag (bit 21) is not a tracked flag: POPFD leaves it in c_flag_k and the
+                // flush below rebuilds that word from the arithmetic flags alone. Carry it over,
+                // otherwise the classic CPUID-presence test (toggle bit 21 with POPFD, read it
+                // back with PUSHFD) concludes that the CPU has no CPUID. bink2w32.dll does that
+                // test, then finds no MMX/SSE2 colour converter and BinkCopyToBuffer writes
+                // nothing: every Bink video stays black.
+                let old = self.b.ins().load(types::I32, mf_trusted(), self.cpu, OFF_EFLAGS);
+                let id = self.b.ins().band_imm(old, 0x0020_0000);
                 self.flush_eflags_to_cpu();
                 let fl = self.b.ins().load(types::I32, mf_trusted(), self.cpu, OFF_EFLAGS);
+                let fl = self.b.ins().bor(fl, id);
+                self.b.ins().store(mf_trusted(), fl, self.cpu, OFF_EFLAGS);
                 let fl = self.b.ins().bor_imm(fl, 0x202); // reserved bit 1 + IF
                 if m == Mnemonic::Pushf {
                     self.push16(fl);
@@ -1984,6 +2155,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 } else {
                     0u32
                 };
+                if self.sm_level != 0 {
+                    // movs / stos store through EDI in the helper
+                    self.sm_pending = true;
+                    self.sm_last_valid = false;
+                }
                 self.flush_all_touched_to_cpu();
                 let opv = self.b.ins().iconst(types::I32, op as i64);
                 let szv = self.b.ins().iconst(types::I32, esz as i64);
@@ -2249,6 +2425,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.push32(ret_v);
                 let need_arith = (self.cur_live_flags & ALL_ARITH_FLAGS) != 0;
                 self.flush_before_call(need_arith || self.usage.writes_df);
+                // ModRM order: 3 ebx, 5 ebp, 6 esi, 7 edi
+                let saved_before = if CHECK_CALLEE_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
+                    Some([3usize, 6, 7, 5].map(|r| self.b.ins().load(types::I32, mf_trusted(), self.cpu, GPR_OFFSETS[r])))
+                } else {
+                    None
+                };
 
                 // Inline probe-0 CodeTable fast-path: skips ac_jit_call C FFI, OnceLock, and ldar barrier.
                 let slots_gv = self.helper_gv(HelperId::CodeTableSlots);
@@ -2301,6 +2483,29 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
                 self.b.switch_to_block(cont_blk);
                 self.b.seal_block(cont_blk);
+
+                if let Some(before) = saved_before {
+                    let mut mask = self.b.ins().iconst(types::I32, 0);
+                    for (bit, (r, old)) in [3usize, 6, 7, 5].iter().zip(before.iter()).enumerate() {
+                        let now = self.b.ins().load(types::I32, mf_trusted(), self.cpu, GPR_OFFSETS[*r]);
+                        let ne = self.b.ins().icmp(IntCC::NotEqual, now, *old);
+                        let ne32 = self.b.ins().uextend(types::I32, ne);
+                        let sh = self.b.ins().ishl_imm(ne32, bit as i64);
+                        mask = self.b.ins().bor(mask, sh);
+                    }
+                    let bad_blk = self.b.create_block();
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(bad_blk);
+                    self.b.ins().brif(mask, bad_blk, &[], ok_blk, &[]);
+                    self.b.switch_to_block(bad_blk);
+                    self.b.seal_block(bad_blk);
+                    let gv_cs = self.helper_gv(HelperId::CalleeSaved);
+                    let fptr_cs = self.b.ins().symbol_value(types::I64, gv_cs);
+                    self.b.ins().call_indirect(self.sig_callee_saved, fptr_cs, &[self.cpu, target_v, ret_v, mask]);
+                    self.b.ins().jump(ok_blk, &[]);
+                    self.b.switch_to_block(ok_blk);
+                    self.b.seal_block(ok_blk);
+                }
 
                 self.reload_after_call(need_arith || self.usage.uses_df);
                 Ok(false)
@@ -2703,6 +2908,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         }
                         _ => self.b.ins().bxor(val, mask),
                     };
+                    self.sm_before_store(ins);
                     self.store_mem_sized(ptr, nv, sz);
                 }
             }
@@ -2814,6 +3020,7 @@ pub fn compile_function_for_isa(
         let sig_lock_rmw = mk_sig(&mut b, &[types::I64, types::I32, types::I32, types::I32, types::I32], Some(types::I32));
         let sig_u32_u32 = mk_sig(&mut b, &[types::I64, types::I64, types::I32, types::I32], None);
         let sig_unimpl = mk_sig(&mut b, &[types::I64, types::I32, types::I32], None);
+        let sig_callee_saved = mk_sig(&mut b, &[types::I64, types::I32, types::I32, types::I32], None);
 
         let mut blocks = HashMap::with_capacity(decoded.block_starts.len());
         for &start in &decoded.block_starts {
@@ -2823,6 +3030,33 @@ pub fn compile_function_for_isa(
         }
 
         let is_thunk = decoded.instructions.len() <= 6 && decoded.block_starts.len() == 1;
+        // `push ebp; mov ebp, esp`: EBP addresses the stack frame for the whole function.
+        let sm_frame_ebp = {
+            let mut it = decoded.instructions.range(decoded.entry..);
+            match (it.next(), it.next()) {
+                (Some((_, i0)), Some((_, i1))) => {
+                    i0.mnemonic() == Mnemonic::Push
+                        && i0.op0_kind() == OpKind::Register
+                        && i0.op0_register() == Register::EBP
+                        && i1.mnemonic() == Mnemonic::Mov
+                        && i1.op0_kind() == OpKind::Register
+                        && i1.op0_register() == Register::EBP
+                        && i1.op1_kind() == OpKind::Register
+                        && i1.op1_register() == Register::ESP
+                }
+                _ => false,
+            }
+        };
+        let sm_relaxed = is_relaxed(decoded.entry);
+        let sm_stores = sm_relaxed
+            && decoded.instructions.values().any(|i| {
+                let base = i.memory_base();
+                i.is_string_instruction()
+                    || (i.op0_kind() == OpKind::Memory
+                        && !matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+                        && i.flow_control() == FlowControl::Next
+                        && !(base == Register::ESP || (base == Register::EBP && sm_frame_ebp)))
+            });
         let mut lower = Lowerer {
             b: &mut b,
             cpu,
@@ -2842,6 +3076,13 @@ pub fn compile_function_for_isa(
             usage,
             entry_va: decoded.entry,
             is_thunk,
+            sm_level: strongmem_level(),
+            sm_pending: false,
+            sm_last_base: Register::None,
+            sm_last_valid: false,
+            sm_frame_ebp,
+            sm_relaxed,
+            sm_stores,
             helper_gvs: [None; HELPER_COUNT],
             sig_call_guest,
             sig_jit_fn,
@@ -2855,6 +3096,7 @@ pub fn compile_function_for_isa(
             sig_lock_rmw,
             sig_u32_u32,
             sig_unimpl,
+            sig_callee_saved,
         };
 
         lower.load_state_from_cpu(entry_live_flags);
@@ -2871,15 +3113,38 @@ pub fn compile_function_for_isa(
 
             let mut pc = start_pc;
             let mut terminated = false;
+            lower.sm_pending = false;
+            lower.sm_last_valid = false;
 
             while let Some(ins) = decoded.instructions.get(&pc) {
                 if pc != start_pc && lower.blocks.contains_key(&pc) {
                     let next_blk = lower.blocks[&pc];
+                    lower.sm_block_end(false);
                     lower.b.ins().jump(next_blk, &[]);
                     terminated = true;
                     break;
                 }
                 lower.cur_live_flags = live_flags.get(&pc).copied().unwrap_or(ALL_ARITH_FLAGS);
+                if lower.sm_level != 0 {
+                    let fc = ins.flow_control();
+                    if fc != FlowControl::Next {
+                        let always = lower.sm_level >= 2
+                            && matches!(fc, FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return);
+                        lower.sm_block_end(always);
+                    } else if lower.sm_level >= 2
+                        && !lower.sm_pending
+                        && ins.op0_kind() == OpKind::Memory
+                        && !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+                    {
+                        // A float or vector store does not go through write_op_sized: any
+                        // instruction with a memory destination outside the stack counts.
+                        let base = ins.memory_base();
+                        if !(base == Register::ESP || (base == Register::EBP && lower.sm_frame_ebp)) {
+                            lower.sm_pending = true;
+                            lower.sm_last_valid = false;
+                        }
+                    }
+                }
                 let ended = lower.lower_insn(ins)?;
                 if ended {
                     terminated = true;
@@ -2889,6 +3154,7 @@ pub fn compile_function_for_isa(
             }
 
             if !terminated {
+                lower.sm_block_end(false);
                 let tv = lower.b.ins().iconst(types::I32, pc as i64);
                 lower.emit_tail(tv);
             }
@@ -2924,7 +3190,11 @@ pub fn compile_function_for_isa(
                 }
             }
         }
-        (compiled.code_buffer().to_vec(), raw_relocs)
+        let mut bytes = compiled.code_buffer().to_vec();
+        if cfg!(target_arch = "aarch64") {
+            relax_fences(&mut bytes, is_relaxed(decoded.entry));
+        }
+        (bytes, raw_relocs)
     };
 
     let relocs: Vec<(u32, u16)> = raw_relocs

@@ -211,6 +211,12 @@ uint32_t tm_proc_address(const char *dll_in, const char *name) {
     return TM_SHIM_BASE + (uint32_t)k * TM_SHIM_STRIDE;
 }
 
+const char *tm_shim_key_for_fn(uintptr_t fn) {
+    for (uint32_t i = 0; i < g_nshims; i++)
+        if ((uintptr_t)g_shims[i].fn == fn) return g_shims[i].key;
+    return NULL;
+}
+
 const char *tm_import_name(uint32_t va) {
     if (va >= TM_SHIM_BASE && va < TM_SHIM_BASE + g_nshims * TM_SHIM_STRIDE && (va - TM_SHIM_BASE) % TM_SHIM_STRIDE == 0)
         return g_shims[(va - TM_SHIM_BASE) / TM_SHIM_STRIDE].key;
@@ -339,6 +345,11 @@ static int tm_shim_is_lockfree(const char *key) {
             || !strcmp(fn, "sqrt") || !strcmp(fn, "pow") || !strcmp(fn, "exp") || !strcmp(fn, "log") || !strcmp(fn, "log10")
             || !strcmp(fn, "floor") || !strcmp(fn, "ceil") || !strcmp(fn, "fmod") || !strcmp(fn, "fabs")
             || !strcmp(fn, "abs") || !strcmp(fn, "labs")
+            || !strcmp(fn, "tolower") || !strcmp(fn, "toupper") || !strcmp(fn, "isalpha") || !strcmp(fn, "isdigit")
+            || !strcmp(fn, "isspace") || !strcmp(fn, "strstr") || !strcmp(fn, "strnlen") || !strcmp(fn, "wcslen")
+            || !strcmp(fn, "_wcsicmp") || !strcmp(fn, "_wcsnicmp") || !strcmp(fn, "wcsncpy")
+            || !strcmp(fn, "_isnan") || !strcmp(fn, "_finite") || !strcmp(fn, "ldexp") || !strcmp(fn, "frexp")
+            || !strcmp(fn, "modf") || !strcmp(fn, "atoi")
             || strncmp(fn, "_CI", 3) == 0 || strncmp(fn, "__libm_sse2_", 12) == 0;
     }
     return 0;
@@ -372,6 +383,46 @@ recomp_func_t recomp_lookup_import(uint32_t va) {
 /* ------------------------------------------------ PE loading */
 static uint32_t le32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+/* bink2w32.dll has three versions of its audio transform (tables of ten functions) and picks one from
+ * CPUID: SSE3, SSE, plain. In the plain-SSE version two functions (10030BE0 and 10030D00) emulate
+ * ADDSUBPS with the sign mask on the wrong lanes, so real and imaginary parts are swapped in sign and
+ * every soundtrack crackles. No PC of the last twenty years takes that path, but our CPUID reports SSE2
+ * without SSE3 and does. Point the SSE table at the plain functions, which give the same output as the
+ * SSE3 ones bit for bit. BSR_NO_BINKFIX=1 leaves the DLL alone. */
+static void bink_audio_fix(uint32_t base, uint32_t size) {
+    static const uint32_t plain[10] = { 0x2E540, 0x2E880, 0x2EBC0, 0x2F1A0, 0x2F770, 0x2FC80, 0x30050, 0x30130, 0x301F0, 0x303F0 };
+    static const uint32_t sse[10]   = { 0x30AC0, 0x30BE0, 0x30D00, 0x30E10, 0x31130, 0x30FF0, 0x312A0, 0x31300, 0x30F20, 0x31360 };
+    const char *e = getenv("BSR_NO_BINKFIX");
+    if ((e && *e && strcmp(e, "0")) || size < 0x3B3B0u) return;
+    for (int i = 0; i < 10; i++)
+        if (rd32(base + 0x3B360u + 4u * i) != base + plain[i] || rd32(base + 0x3B388u + 4u * i) != base + sse[i]) return;
+    for (int i = 0; i < 10; i++) wr32(base + 0x3B388u + 4u * i, base + plain[i]);
+    TM_INFO("guest fix: Bink's SSE audio transform (wrong signs in the DLL) replaced by the plain one");
+}
+
+/* BSR_POKE=<va hex>:<hex bytes>[,<va>:<bytes>...] (diagnostics): write bytes into the guest data of
+ * an image once it is mapped and relocated, e.g. to swap entries of a table of function pointers.
+ * Not for code: translations of guest code are cached. */
+void tm_apply_pokes(uint32_t base, uint32_t size) {
+    const char *e = getenv("BSR_POKE");
+    while (e && *e) {
+        char *end;
+        unsigned long va = strtoul(e, &end, 16);
+        if (end == e || *end != ':') break;
+        const char *p = end + 1;
+        uint32_t n = 0;
+        int in = va >= base && va < (unsigned long)base + size;
+        while (isxdigit((unsigned char)p[0]) && isxdigit((unsigned char)p[1])) {
+            char b[3] = { p[0], p[1], 0 };
+            if (in && va + n < (unsigned long)base + size) wr8((uint32_t)(va + n), (uint8_t)strtoul(b, NULL, 16));
+            n++; p += 2;
+        }
+        if (in) TM_INFO("BSR_POKE: %u byte(s) written at %08lX", n, va);
+        if (*p != ',') break;
+        e = p + 1;
+    }
+}
 
 int tm_load_image(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -483,6 +534,20 @@ int tm_bind_imports(void) {
 }
 
 /* ------------------------------------------------ lifted bundled DLLs */
+/* 1 when va lies in an executable section of the PE image mapped at base. A DLL can export
+ * data (MSVCP110.dll exports the vtables of its iostream classes and the locale::id objects of
+ * its facets): such an export must be bound as an address, not called. */
+static int image_va_is_code(uint32_t base, uint32_t va) {
+    uint32_t pe = base + rd32(base + 0x3C);
+    uint16_t nsec = rd16(pe + 6), optsz = rd16(pe + 20);
+    uint32_t sh = pe + 24 + optsz;
+    for (int i = 0; i < nsec; i++, sh += 40) {
+        uint32_t vsz = rd32(sh + 8), sva = base + rd32(sh + 12), ch = rd32(sh + 36);
+        if (va >= sva && va < sva + vsz) return (ch & 0x20000000u) != 0;   /* IMAGE_SCN_MEM_EXECUTE */
+    }
+    return 1;
+}
+
 /* Map one DLL from the game directory at the base it was lifted for. Returns
  * its entry point VA (0 if none), or 0xFFFFFFFF on failure. */
 static uint32_t load_module(const tm_lifted_module *m) {
@@ -571,6 +636,8 @@ static uint32_t load_module(const tm_lifted_module *m) {
 #ifdef AC_LAZY_JIT
     ac_jit_add_image(base, (const uint8_t *)G2H(base), size);
 #endif
+    if (!strcasecmp(m->dll, "bink2w32.dll")) bink_audio_fix(base, size);
+    tm_apply_pokes(base, size);
     /* exports of the DLL = the lifted functions behind the main image's imports */
     int nexp = 0, nmiss = 0;
     if (exp_rva) {
@@ -579,6 +646,7 @@ static uint32_t load_module(const tm_lifted_module *m) {
         for (uint32_t i = 0; i < nnames; i++) {
             const char *nm = (const char *)G2H(base + rd32(names + 4 * i));
             uint32_t fva = base + rd32(funcs + 4u * rd16(ords + 2 * i));
+            if (!image_va_is_code(base, fva)) { tm_register_data_import(m->dll, nm, fva); nexp++; continue; }
 #ifdef AC_LAZY_JIT
             /* Encode guest VA with bit 0 = 0 so ac_jit_try_host jumps directly into JIT code. */
             tm_register_lifted_export(m->dll, nm, (recomp_func_t)((uintptr_t)fva << 1));
@@ -597,6 +665,50 @@ static uint32_t load_module(const tm_lifted_module *m) {
     return entry ? base + entry : 0;
 }
 
+/* The main image was bound before the lifted modules existed: an import that turned out to be
+ * a data export of one of them still points at its synthetic shim address. Point it at the data. */
+static int rebind_data_imports(uint32_t base) {
+    uint32_t pe = base + rd32(base + 0x3C);
+    uint32_t imp = rd32(pe + 24 + 96 + 8);
+    int n = 0;
+    if (imp) for (uint32_t d = base + imp; rd32(d + 12); d += 20) {
+        uint32_t iat = base + rd32(d + 16);
+        for (uint32_t k = 0;; k++) {
+            uint32_t va = rd32(iat + 4 * k);
+            if (!va) break;
+            if (va < TM_SHIM_BASE || va >= TM_SHIM_BASE + g_nshims * TM_SHIM_STRIDE || (va - TM_SHIM_BASE) % TM_SHIM_STRIDE) continue;
+            uint32_t dva = g_shims[(va - TM_SHIM_BASE) / TM_SHIM_STRIDE].data_va;
+            if (dva) { wr32(iat + 4 * k, dva); n++; }
+        }
+    }
+    return n;
+}
+
+/* Imports of the main image still without an implementation once every module is in. */
+static void report_missing_imports(uint32_t base) {
+    uint32_t pe = base + rd32(base + 0x3C);
+    uint32_t imp = rd32(pe + 24 + 96 + 8);
+    int n = 0;
+    if (imp) for (uint32_t d = base + imp; rd32(d + 12); d += 20) {
+        const char *dll = (const char *)G2H(base + rd32(d + 12));
+        uint32_t ilt = rd32(d) ? base + rd32(d) : base + rd32(d + 16);
+        for (uint32_t k = 0;; k++) {
+            uint32_t ent = rd32(ilt + 4 * k);
+            if (!ent) break;
+            char name[256];
+            if (ent & 0x80000000u) snprintf(name, sizeof name, "#%u", ent & 0xFFFF);
+            else snprintf(name, sizeof name, "%s", (const char *)G2H(base + ent + 2));
+            if (tm_proc_address(dll, name)) continue;
+            if (n < 300) TM_WARN("  still missing: %s!%s", dll, name);
+            n++;
+        }
+    }
+    TM_INFO("main image: %d imports still without implementation after the lifted modules", n);
+}
+
+/* Shims that must win over a lifted export (registered after the modules), e.g. GOG common.dll. */
+__attribute__((weak)) void tm_after_lifted_modules(void) {}
+
 void tm_load_lifted_modules(void) {
     for (const tm_lifted_module *m = tm_lifted_modules; m->dll; m++) {
 #ifndef AC_LAZY_JIT
@@ -608,6 +720,10 @@ void tm_load_lifted_modules(void) {
         uint32_t ok = tm_call_guest(entry, 3, m->base, 1, 0);
         if (!ok) TM_WARN("lifted module %s: DllMain returned FALSE", m->dll);
     }
+    tm_after_lifted_modules();
+    int nd = rebind_data_imports(g_image.image_base);
+    if (nd) TM_INFO("main image: %d imports bound to data exports of lifted modules", nd);
+    report_missing_imports(g_image.image_base);
 }
 
 /* ------------------------------------------------ static TLS */

@@ -50,6 +50,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
     static native String nativeLogTail();
     static native void nativeSetSurface(Surface surface);
     static native int nativePresentCount();
+    static native int nativeSavesWritten();
     static native void nativePad(int index, boolean connected, int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
     static native void nativeKey(int vk, boolean down);
     static native void nativeMouse(float nx, float ny, int buttons, int wheel);
@@ -97,7 +98,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
     private boolean touchOverlayUserState;
     private TouchPad touchPad;
     private TextSink textSink;
-    private TextView kbdButton, padToggleButton;
+    private TextView kbdButton, padToggleButton, saveNote;
     private static MainActivity current;
     private SensorManager sensorMgr;
     private Sensor gyroSensor;
@@ -230,6 +231,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
         kbdButton.setVisibility(View.GONE);
         topTools.addView(kbdButton);
         frame.addView(topTools, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END));
+
+        saveNote = new TextView(this);
+        saveNote.setTextSize(16);
+        saveNote.setTextColor(Color.WHITE);
+        saveNote.setShadowLayer(6f, 0f, 1f, Color.BLACK);
+        saveNote.setBackgroundColor(Color.argb(120, 0, 0, 0));
+        saveNote.setPadding(34, 12, 34, 12);
+        saveNote.setVisibility(View.GONE);
+        FrameLayout.LayoutParams np = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        np.topMargin = 28;
+        frame.addView(saveNote, np);
 
         current = this;
         ((android.hardware.input.InputManager) getSystemService(INPUT_SERVICE)).registerInputDeviceListener(
@@ -825,6 +837,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
     void poll() {
         ui.postDelayed(() -> {
             if (started) {
+                pollSaves();
                 String s = nativeStatus();
                 if (nativeIsLazyJit() && nativePresentCount() == 0) {
                     long[] st = nativeJitStats();
@@ -987,7 +1000,69 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
             java.util.Arrays.fill(touchState, 0);
             if (started) sendMergedPad();
         }
-        if (padToggleButton != null) padToggleButton.setAlpha(show ? 1.0f : 0.45f);
+        float alpha = touchAlpha();
+        touchPad.setAlpha(alpha);
+        if (kbdButton != null) kbdButton.setAlpha(alpha);
+        if (padToggleButton != null) padToggleButton.setAlpha((show ? 1.0f : 0.45f) * alpha);
+    }
+
+    /* Message at the top of the screen: "Saved" once the game has written and closed the file (quick save,
+     * menu or automatic save), "not saved" when a press on Save produced none within SAVE_WAIT_MS. */
+    private static final int SAVE_WAIT_MS = 15000;
+    private static int savesSeen;        /* static like the native count: both survive a new activity */
+    private long savePressedAt;
+    private String noteLang;
+    private final Runnable hideNote = () -> { if (saveNote != null) saveNote.setVisibility(View.GONE); };
+    private void note(String en, String fr, String de, int ms) {
+        if (noteLang == null) {
+            noteLang = "";
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(userDir(), "env.txt")))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    line = line.trim();
+                    if (line.startsWith("BSR_LANG=")) noteLang = line.substring(9).trim().toLowerCase(Locale.ROOT);
+                }
+            } catch (Exception ignored) { }
+        }
+        saveNote.setText(noteLang.equals("french") ? fr : noteLang.equals("german") ? de : en);
+        saveNote.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hideNote);
+        ui.postDelayed(hideNote, ms);
+    }
+    static void onQuickKey(boolean save) {
+        MainActivity a = current;
+        if (a == null || !a.started) return;
+        if (save) {
+            a.savePressedAt = android.os.SystemClock.uptimeMillis();
+            a.note("Saving\u2026", "Sauvegarde\u2026", "Speichern\u2026", SAVE_WAIT_MS + 1000);
+        } else a.note("Loading\u2026", "Chargement\u2026", "Laden\u2026", 3000);
+    }
+    private void pollSaves() {
+        int n = nativeSavesWritten();
+        if (n != savesSeen) {
+            savesSeen = n;
+            savePressedAt = 0;
+            note("\u2713 Game saved", "\u2713 Partie sauvegard\u00e9e", "\u2713 Spiel gespeichert", 2500);
+        } else if (savePressedAt != 0 && android.os.SystemClock.uptimeMillis() - savePressedAt > SAVE_WAIT_MS) {
+            savePressedAt = 0;
+            note("Not saved", "Aucune sauvegarde faite", "Nicht gespeichert", 4000);
+        }
+    }
+
+    /* Opacity of the touch controls: BSR_TOUCH_ALPHA=<10..100> (percent) in <user dir>/env.txt. */
+    private float touchAlphaCached = -1f;
+    private float touchAlpha() {
+        if (touchAlphaCached >= 0f) return touchAlphaCached;
+        float a = 1.0f;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(userDir(), "env.txt")))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                line = line.trim();
+                if (line.startsWith("BSR_TOUCH_ALPHA=")) a = Integer.parseInt(line.substring(16).trim()) / 100.0f;
+            }
+        } catch (Exception ignored) { }
+        touchAlphaCached = Math.max(0.1f, Math.min(1.0f, a));
+        return touchAlphaCached;
     }
 
     @SuppressWarnings("deprecation")

@@ -166,12 +166,14 @@ uint32_t tm_eh_fill_vas(uint32_t *out, uint32_t cap) {
 
 extern int tm_machine_held(void);
 
+/* _setjmp: bionic's setjmp() also saves the signal mask, two system calls for every guest function
+ * with an exception handler (4 % of the render thread). */
 void tm_eh_wrap_jit(uint32_t va, uint32_t expected_ret) {
     eh_anchor a;
     int saved_holds = tm_machine_held();
     a.va = va; a.esp = g_esp; a.up = t_top; a.funcinfo = 0; a.cont = 0; a.frame = 0;
     t_top = &a;
-    if (setjmp(a.jb) == 0) {
+    if (_setjmp(a.jb) == 0) {
         ac_jit_run_unwrapped(RECOMP_CPU_GLOBAL, (uintptr_t)g_mem_base, va, expected_ret);
         t_top = a.up;
         return;
@@ -181,7 +183,7 @@ void tm_eh_wrap_jit(uint32_t va, uint32_t expected_ret) {
         g_ebp = a.frame;
         g_esp = rd32(a.frame - 0x10);
         t_top = &a;
-        if (setjmp(a.jb) == 0) {
+        if (_setjmp(a.jb) == 0) {
             ac_jit_run_unwrapped(RECOMP_CPU_GLOBAL, (uintptr_t)g_mem_base, a.cont, expected_ret);
             break;
         }

@@ -27,4 +27,10 @@ if [ ! -d third_party/pcrecomp/.git ]; then
   test "$(git -C third_party/pcrecomp rev-parse HEAD^{tree})" = "$(cat tools/patches/pcrecomp/TREE)" \
     || { echo "pcrecomp: patched tree differs from the tested one"; exit 1; }
 fi
+if [ ! -d third_party/lsfg-vk-android/.git ]; then
+  echo "fetch lsfg-vk-android 437208aa (MIT, optional frame generation engine; no shader of Lossless Scaling in it)"
+  git clone -q https://github.com/GameNative/lsfg-vk-android.git third_party/lsfg-vk-android
+  git -C third_party/lsfg-vk-android -c advice.detachedHead=false checkout -q 437208aad4296629bc5ebd98570f932c612a69fa
+  git -C third_party/lsfg-vk-android submodule update -q --init --recursive --depth 1
+fi
 echo "third-party sources ready"

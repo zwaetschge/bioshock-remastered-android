@@ -459,10 +459,11 @@ static void bsr_GetClassInfoEx(void) {
     /* Return 0 (not registered yet) so UE registers its own window class cleanly */
     RET(0, 3);
 }
+uint32_t tm_call_wndproc(uint32_t proc, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 static void bsr_CallWindowProcA(void) {
     uint32_t wp = ARG(0), hw = ARG(1), msg = ARG(2), w = ARG(3), l = ARG(4);
     if (wp >= 0x10000u && (wp < TM_SHIM_BASE || wp >= TM_SHIM_BASE + TM_SHIM_MAX * TM_SHIM_STRIDE)) {
-        uint32_t r = tm_call_guest(wp, 4, hw, msg, w, l);
+        uint32_t r = tm_call_wndproc(wp, hw, msg, w, l);
         RET(r, 5);
     }
     RET(0, 5);

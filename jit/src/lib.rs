@@ -120,6 +120,8 @@ impl JitEngine {
             return None;
         }
 
+        lower::lighten_fences(target, &mut patched);
+
         let ptr = match self.arena.emit(&patched) {
             Ok(p) => p,
             Err(e) => {
@@ -242,6 +244,25 @@ pub unsafe extern "C" fn ac_jit_set_aot_bundle(ptr: *const u8, len: usize) {
 
 /// Initialize the Lazy JIT engine with the main PE32 image (`farcry3.exe`)
 /// and optional persistent on-device cache directory.
+/// Keep the translations of guest entries in `[lo, hi)` out of the disk cache, both ways.
+/// Call before `ac_jit_init`; the runtime patches guest code in that range afterwards.
+#[no_mangle]
+pub extern "C" fn ac_jit_set_uncached_range(lo: u32, hi: u32) {
+    cache::set_uncached_range(lo, hi);
+}
+
+/// Guest functions in `lo..hi` run on one thread at a time (lower::set_strongmem_level). Before init.
+#[no_mangle]
+pub extern "C" fn ac_jit_set_relaxed_range(lo: u32, hi: u32) {
+    lower::set_relaxed_range(lo, hi);
+}
+
+/// Guest functions in `lo..hi` get lighter barriers, same disk cache (lower::add_light_range). Before init.
+#[no_mangle]
+pub extern "C" fn ac_jit_add_light_range(lo: u32, hi: u32) {
+    lower::add_light_range(lo, hi);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ac_jit_init(
     cache_dir: *const c_char,
@@ -277,6 +298,31 @@ pub unsafe extern "C" fn ac_jit_init(
     let fp_len = (exe_size as usize).min(4 * 1024 * 1024);
     let fp_slice = core::slice::from_raw_parts(exe_ptr, fp_len);
     let sha16 = sha256::hex16(&sha256::sha256(fp_slice));
+
+    // Strong memory ordering (lower::set_strongmem_level). Guest threads that take turns under
+    // the machine lock (TM_PARALLEL_JIT=0) need none. In parallel the default is the safest
+    // level; AC_JIT_STRONGMEM=0|1|2 chooses. Each level has its own code cache file.
+    let parallel = std::env::var("TM_PARALLEL_JIT").map(|v| !v.starts_with('0')).unwrap_or(true);
+    let strongmem = match std::env::var("AC_JIT_STRONGMEM").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(n) => n.min(2),
+        None => {
+            if parallel {
+                2
+            } else {
+                0
+            }
+        }
+    };
+    lower::set_strongmem_level(strongmem);
+    eprintln!("ac_jit strong memory ordering level {strongmem} (parallel guest threads: {parallel})");
+    let sha16 = if strongmem == 0 { sha16 } else { format!("{sha16}-sm{strongmem}r") };
+    let check_cs = std::env::var("AC_JIT_CHECK_CALLEE_SAVED").map(|v| v.trim() == "1").unwrap_or(false);
+    lower::set_check_callee_saved(check_cs);
+    if check_cs {
+        eprintln!("ac_jit diagnostics: callee-saved registers checked after every guest call");
+    }
+    // the checks are compiled in: such code must not share the cache of the normal one
+    let sha16 = if check_cs { format!("{sha16}-cs") } else { sha16 };
 
     let aot_ptr = AOT_BUNDLE_PTR.load(Ordering::Acquire);
     let aot_len = AOT_BUNDLE_LEN.load(Ordering::Acquire);
@@ -352,6 +398,29 @@ pub unsafe extern "C" fn ac_jit_run_unwrapped(
     expected_ret: u32,
 ) {
     engine().run_loop(cpu, mem_base, target_va, expected_ret, true);
+}
+
+/// Diagnostics (crash handler): the guest VA of the compiled function whose host code starts
+/// closest below `host_pc`, and that start in `*start_out`; 0 when none.
+#[no_mangle]
+pub unsafe extern "C" fn ac_jit_guest_for_host(host_pc: usize, start_out: *mut usize) -> u32 {
+    let Some(eng) = ENGINE.get() else { return 0 };
+    let a = eng.main_table.nearest_below(host_pc);
+    let b = eng.eh_body_table.nearest_below(host_pc);
+    let best = match (a, b) {
+        (Some(x), Some(y)) => Some(if x.1 >= y.1 { x } else { y }),
+        (x, None) => x,
+        (None, y) => y,
+    };
+    match best {
+        Some((va, p)) => {
+            if !start_out.is_null() {
+                *start_out = p;
+            }
+            va
+        }
+        None => 0,
+    }
 }
 
 /// Query JIT statistics for live UI progress display.

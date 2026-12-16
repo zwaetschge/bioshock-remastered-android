@@ -98,12 +98,56 @@ void tm_path_set_roots(const char *game, const char *user, const char *temp) {
 
 static int prefix_ci(const char *s, const char *p) { return !strncasecmp(s, p, strlen(p)) && (s[strlen(p)] == 0 || s[strlen(p)] == '/'); }
 
+/* Paths below the user folders that do not exist, remembered with the deepest folder that does: as long
+ * as that folder keeps its modification time nothing was created in it, so the path is still missing.
+ * Loading a level asks for thousands of such paths; each took a dozen file system calls.
+ * BSR_NO_MISS_CACHE=1 turns it off. */
+#define MISS_SLOTS 4096u
+typedef struct { char *path, *out, *dir; struct timespec mt; } miss_rec;
+static miss_rec g_miss[MISS_SLOTS];
+static pthread_mutex_t g_miss_mu = PTHREAD_MUTEX_INITIALIZER;
+static int miss_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("BSR_NO_MISS_CACHE"); v = !(e && *e == '1'); }
+    return v;
+}
+static unsigned miss_slot(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u;
+    return (h ^ (h >> 15)) % MISS_SLOTS;
+}
+static int miss_known(char *path) {
+    struct stat st; int hit = 0;
+    if (!miss_on()) return 0;
+    pthread_mutex_lock(&g_miss_mu);
+    miss_rec *r = &g_miss[miss_slot(path)];
+    if (r->path && !strcmp(r->path, path) && stat(r->dir, &st) == 0
+        && st.st_mtim.tv_sec == r->mt.tv_sec && st.st_mtim.tv_nsec == r->mt.tv_nsec) {
+        snprintf(path, 2048, "%s", r->out);
+        hit = 1;
+    }
+    pthread_mutex_unlock(&g_miss_mu);
+    return hit;
+}
+static void miss_note(const char *path, const char *out, const char *dir, const struct stat *ds) {
+    struct timespec now;
+    if (!miss_on()) return;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (now.tv_sec - ds->st_mtim.tv_sec < 2) return;      /* changed just now: its time may not tell the next change */
+    pthread_mutex_lock(&g_miss_mu);
+    miss_rec *r = &g_miss[miss_slot(path)];
+    free(r->path); free(r->out); free(r->dir);
+    r->path = strdup(path); r->out = strdup(out); r->dir = strdup(dir); r->mt = ds->st_mtim;
+    if (!r->path || !r->out || !r->dir) { free(r->path); free(r->out); free(r->dir); memset(r, 0, sizeof *r); }
+    pthread_mutex_unlock(&g_miss_mu);
+}
+
 /* Resolve each component case-insensitively below `root` (already exists).
- * Returns 0 if confirmed nonexistent inside the read-only game tree (g_game_dir),
- * 1 otherwise. */
+ * Returns 0 if confirmed nonexistent, 1 otherwise. */
 static int resolve_ci(char *path, size_t root_len) {
     int is_game = (g_game_dir[0] && root_len == strlen(g_game_dir) && !strncmp(path, g_game_dir, root_len));
     struct stat st;
+    if (!is_game && miss_known(path)) return 0;
     if (!is_game && stat(path, &st) == 0) return 1;
     char out[2048];
     size_t olen = root_len;
@@ -132,11 +176,21 @@ static int resolve_ci(char *path, size_t root_len) {
             char cand[2048];
             snprintf(cand, sizeof cand, "%s/%s", out, comp);
             if (stat(cand, &st) != 0) {
+                struct stat ds;
+                int have_ds = olen && stat(out, &ds) == 0, found = 0;
                 DIR *d = opendir(olen ? out : "/");
                 if (d) {
                     struct dirent *de;
-                    while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); break; }
+                    while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); found = 1; break; }
                     closedir(d);
+                }
+                if (d && have_ds && !found) {          /* nothing below a missing component can exist */
+                    char dir[2048];
+                    snprintf(dir, sizeof dir, "%s", out);
+                    snprintf(out + olen, sizeof out - olen, "/%s", p);
+                    miss_note(path, out, dir, &ds);
+                    exists = 0;
+                    break;
                 }
             }
         }
@@ -252,8 +306,51 @@ typedef struct {
     size_t rbuf_len;     /* valid bytes in rbuf */
     pthread_mutex_t mu;
 } tm_file;
+/* Saved games completely written so far (the .bsb file, closed after writing): the app shows a message. */
+static int g_saves_written;
+int tm_saves_written(void) { return __atomic_load_n(&g_saves_written, __ATOMIC_RELAXED); }
+/* The game deletes X.bsb before it writes the new one, seconds later: a crash in between lost the save.
+ * The old file is kept as X.bsb.prev until the new one is complete; an interrupted save (X.bsh still
+ * there) is undone at the next start. */
+static int is_save_file(const char *p) { size_t n = strlen(p); return n > 4 && !strcasecmp(p + n - 4, ".bsb"); }
+static int delete_host_file(const char *host) {
+    struct stat st; char prev[2100];
+    if (is_save_file(host) && stat(host, &st) == 0 && st.st_size > 0) {
+        snprintf(prev, sizeof prev, "%s.prev", host);
+        if (rename(host, prev) == 0) return 0;
+    }
+    return unlink(host);
+}
+void tm_restore_interrupted_saves(void) {
+    char dir[2048], prev[2400], bsb[2400], bsh[2400]; struct stat st;
+    tm_path_to_host("C:\\Users\\Player\\Documents\\BioshockHD\\Bioshock\\SaveGames", dir, sizeof dir);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d)) != NULL;) {
+        size_t n = strlen(e->d_name);
+        if (n < 10 || n > 250 || strcasecmp(e->d_name + n - 9, ".bsb.prev")) continue;
+        snprintf(prev, sizeof prev, "%s/%s", dir, e->d_name);
+        snprintf(bsb, sizeof bsb, "%s/%.*s", dir, (int)(n - 5), e->d_name);
+        snprintf(bsh, sizeof bsh, "%s/%.*s.bsh", dir, (int)(n - 9), e->d_name);
+        if (stat(bsh, &st) == 0) {                     /* the new save was never finished */
+            if (rename(prev, bsb) == 0) { unlink(bsh); TM_WARN("interrupted save undone: %.*s is back", (int)(n - 5), e->d_name); }
+        } else unlink(prev);                           /* the player deleted this save */
+    }
+    closedir(d);
+}
+static void note_saved_game(const tm_file *f) {
+    size_t n = strlen(f->path);
+    struct stat st;
+    if (n < 4 || strcasecmp(f->path + n - 4, ".bsb") || f->fd < 0) return;
+    if ((fcntl(f->fd, F_GETFL) & O_ACCMODE) == O_RDONLY || fstat(f->fd, &st) != 0 || st.st_size == 0) return;
+    __atomic_fetch_add(&g_saves_written, 1, __ATOMIC_RELAXED);
+    char prev[2100]; snprintf(prev, sizeof prev, "%s.prev", f->path); unlink(prev);
+    const char *b = strrchr(f->path, '/');
+    TM_INFO("saved game written: %s (%lld bytes)", b ? b + 1 : f->path, (long long)st.st_size);
+}
 static void file_destroy(tm_object *o) {
     tm_file *f = (tm_file *)o;
+    note_saved_game(f);
     free(f->rbuf);
     pthread_mutex_destroy(&f->mu);
     if (f->fd >= 0) close(f->fd);
@@ -329,6 +426,27 @@ static int fs_log(void) {
     if (tm_fs_log < 0) { const char *e = getenv("TM_FS_LOG"); tm_fs_log = e && *e && *e != '0'; }
     return tm_fs_log;
 }
+/* <user>/fast/<path below the game folder>: a copy of a game file on faster storage (the game may be
+ * on an SD card). Used when it has the size of the original. BSR_NO_FAST_DIR=1 ignores the folder. */
+static int open_fast(const char *host) {
+    static int on = -1;
+    char p[3200]; struct stat a, b;
+    size_t n = strlen(g_game_dir);
+    if (on < 0) {
+        const char *e = getenv("BSR_NO_FAST_DIR");
+        snprintf(p, sizeof p, "%s/fast", g_user_dir);
+        int dir = !(e && *e == '1') && stat(p, &a) == 0 && S_ISDIR(a.st_mode);
+        if (dir) TM_INFO("fast copies of game files: %s", p);
+        on = dir;
+    }
+    if (!on || !n || strncmp(host, g_game_dir, n)) return -1;
+    snprintf(p, sizeof p, "%s/fast%s%s", g_user_dir, host[n] == '/' ? "" : "/", host + n);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &a) || !S_ISREG(a.st_mode) || stat(host, &b) || a.st_size != b.st_size) { close(fd); return -1; }
+    return fd;
+}
+
 static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, uint32_t attrs) {
     char host[2048];
     int is_game = 0, confirmed_missing = 0;
@@ -346,7 +464,7 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, u
     case 4: flags |= O_CREAT; break;                    /* OPEN_ALWAYS */
     case 5: flags |= O_TRUNC; break;                    /* TRUNCATE_EXISTING */
     }
-    if (confirmed_missing && !(flags & O_CREAT)) {
+    if (is_game && confirmed_missing && !(flags & O_CREAT)) {
         tm_set_last_error(2);
         return 0xFFFFFFFFu;
     }
@@ -354,7 +472,8 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, u
     int existed = 0;
     int fd = -1;
     if (is_game && !wr && !(flags & O_CREAT) && !(attrs & 0x02000000u)) {
-        fd = open(host, O_RDONLY | O_CLOEXEC);
+        fd = open_fast(host);
+        if (fd < 0) fd = open(host, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
                 close(fd);
@@ -516,7 +635,7 @@ static void ov_complete(uint32_t ov, uint32_t status, uint32_t bytes) {
     wr32(ov, status); wr32(ov + 4, bytes);
     uint32_t ev = rd32(ov + 16) & ~1u;
     tm_object *o = ev ? tm_handle_get(ev, TMO_EVENT) : NULL;
-    if (o) { tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock(); }
+    if (o) { tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock(); tm_eventlog("overlapped", ev, (int)bytes); }
 }
 static void shim_ReadFile(void) {
     uint32_t h = ARG(0), buf = ARG(1), n = ARG(2), got = ARG(3), ov = ARG(4);
@@ -806,7 +925,7 @@ static void shim_CreateDirectoryW(void) {
     RET(1, 2);
 }
 static void shim_RemoveDirectoryW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (rmdir(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
-static void shim_DeleteFileW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (unlink(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
+static void shim_DeleteFileW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (delete_host_file(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
 static int move_file(uint32_t a, uint32_t b, int replace) {
     char p[1024], q[1024], ha[2048], hb[2048]; struct stat st;
     tm_path_to_host(tm_w2u(a, p, sizeof p), ha, sizeof ha);
@@ -1031,7 +1150,7 @@ static void shim_CreateDirectoryA(void) {
     RET(1, 2);
 }
 static void shim_RemoveDirectoryA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (rmdir(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
-static void shim_DeleteFileA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (unlink(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
+static void shim_DeleteFileA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (delete_host_file(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
 static void shim_MoveFileA(void) {
     char ha[2048], hb[2048]; struct stat st;
     tm_path_to_host(ARGS(0), ha, sizeof ha); tm_path_to_host(ARGS(1), hb, sizeof hb);

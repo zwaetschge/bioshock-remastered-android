@@ -30,10 +30,15 @@ public class TouchPad extends View {
             START = 0x0010, BACK = 0x0020, L3 = 0x0040, R3 = 0x0080,
             LB = 0x0100, RB = 0x0200, A = 0x1000, B = 0x2000, X = 0x4000, Y = 0x8000;
     static final int LT = -1, RT = -2;
+    /* Keyboard keys on the touch pad: -(Windows virtual key). F8 / F9 are the game's QuickSave / QuickLoad.
+     * They fire after a hold of KEY_HOLD_MS, so a stray touch neither overwrites the quick save nor loads it. */
+    static final int KEY_HOLD_MS = 450;
+    static final int KEY_GAME = 0x100;      /* runtime flag: a key for the game, not one of the F8..F12 diagnostics */
+    static final int KEY_F8 = -0x77, KEY_F9 = -0x78;
 
     static final class Btn {
         String label; final int bit; final boolean right; final float fx, fy, fr; final int color;
-        float cx, cy, r; int pointer = -1;
+        float cx, cy, r; int pointer = -1; boolean keyDown;
         Btn(String label, int bit, boolean right, float fx, float fy, float fr, int color) {
             this.label = label; this.bit = bit; this.right = right; this.fx = fx; this.fy = fy; this.fr = fr; this.color = color;
         }
@@ -54,6 +59,8 @@ public class TouchPad extends View {
             new Btn("LB", LB, true, 0.36f, 0.11f, 0.052f, GREY),
             new Btn("☰", START, true, 0.62f, 0.08f, 0.046f, GREY),
             new Btn("◫", BACK, false, 0.62f, 0.08f, 0.046f, GREY),
+            new Btn("Save", KEY_F8, false, 0.80f, 0.08f, 0.046f, GREY),
+            new Btn("Load", KEY_F9, true, 0.80f, 0.08f, 0.046f, GREY),
             new Btn("L3", L3, false, 0.14f, 0.48f, 0.050f, GREY),
             new Btn("▲", DUP, false, 0.22f, 0.12f, 0.048f, GREY),
             new Btn("▼", DDOWN, false, 0.22f, 0.32f, 0.048f, GREY),
@@ -204,6 +211,20 @@ public class TouchPad extends View {
     private void report() {
         int buttons = 0, lt = 0, rt = 0, lx = 0, ly = 0, rx = 0, ry = 0;
         for (Btn b : btns) {
+            if (b.bit <= KEY_F8) {                      /* a keyboard key: sent on its own, not part of the pad state */
+                boolean down = b.pointer >= 0;
+                if (down && !b.keyDown) {
+                    final Btn kb = b; final int held = b.pointer;
+                    postDelayed(new Runnable() { @Override public void run() {
+                        if (kb.pointer != held || !kb.keyDown) return;      /* released before the hold elapsed */
+                        MainActivity.nativeKey(-kb.bit | KEY_GAME, true);
+                        MainActivity.onQuickKey(kb.bit == KEY_F8);
+                        postDelayed(new Runnable() { @Override public void run() { MainActivity.nativeKey(-kb.bit | KEY_GAME, false); } }, 150);
+                    } }, KEY_HOLD_MS);
+                }
+                b.keyDown = down;
+                continue;
+            }
             if (b.pointer < 0) continue;
             if (b.bit == LT) lt = 255;
             else if (b.bit == RT) rt = 255;
@@ -233,6 +254,9 @@ public class TouchPad extends View {
         if (Math.abs(camDx) < 0.02f && Math.abs(camDy) < 0.02f) { camDx = camDy = 0; }
         report();
     };
+
+    /* setAlpha() then blends each shape directly instead of going through an off-screen layer. */
+    @Override public boolean hasOverlappingRendering() { return false; }
 
     @Override protected void onDraw(Canvas c) {
         float h = getHeight();

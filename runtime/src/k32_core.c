@@ -269,8 +269,12 @@ static void shim_RaiseException(void) {
          * purely for a debugger. Without one the handler swallows it, which is
          * exactly a return from here. */
         uint32_t info = ARG(3);
-        if (rd32(info) == 0x1000) TM_INFO("thread %u named '%s'", rd32(info + 8) == 0xFFFFFFFFu ? tm_thread_id() : rd32(info + 8),
-                                          rd32(info + 4) ? (const char *)G2H(rd32(info + 4)) : "");
+        if (rd32(info) == 0x1000) {
+            uint32_t tid = rd32(info + 8) == 0xFFFFFFFFu ? tm_thread_id() : rd32(info + 8);
+            const char *nm = rd32(info + 4) ? (const char *)G2H(rd32(info + 4)) : "";
+            TM_INFO("thread %u named '%s'", tid, nm);
+            tm_thread_set_host_name(tid, nm);
+        }
         RET(0, 4);
     }
     if (ARG(0) == 0xE06D7363u && ARG(2) >= 3 && ARG(3)) {
@@ -372,7 +376,7 @@ static void shim_GetSystemTimeAsFileTime(void) { uint64_t t = filetime_now(); me
  * to float.) */
 static uint64_t guest_uptime_ns(void) {
     static uint64_t origin; static int mode = -1;
-    uint64_t now = tm_now_ns();
+    uint64_t now = tm_now_ns_fast();
     if (mode < 0) {
         const char *e = getenv("TM_TIME_BASE");
         mode = e && !strcmp(e, "boot") ? 0 : 1;
@@ -530,13 +534,15 @@ static void shim_CreateSemaphoreExW(void) { char n[256]; RET(create_named(ARG(3)
 static void shim_SetEvent(void) {
     tm_object *o = tm_handle_get(ARG(0), TMO_EVENT);
     if (!o) { tm_set_last_error(ERROR_INVALID_HANDLE); RET(0, 1); }
-    tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock();
+    tm_event_set(o);
+    tm_eventlog("set", ARG(0), 0);
     RET(1, 1);
 }
 static void shim_ResetEvent(void) {
     tm_object *o = tm_handle_get(ARG(0), TMO_EVENT);
     if (!o) { tm_set_last_error(ERROR_INVALID_HANDLE); RET(0, 1); }
     tm_sync_lock(); o->signaled = 0; tm_sync_unlock();
+    tm_eventlog("reset", ARG(0), 0);
     RET(1, 1);
 }
 static void shim_ReleaseSemaphore(void) {
@@ -586,8 +592,102 @@ static int is_signaled(tm_object *o) {
 #define WAIT_TIMEOUT 0x102u
 #define WAIT_FAILED 0xFFFFFFFFu
 
+/* TM_WAIT_LOG=<part of a thread name, or "all">: where do threads block? Every wait, Sleep and
+ * contended EnterCriticalSection is added up per thread and per guest return address; every
+ * 5 s a thread whose name matches logs the totals of that period. Diagnostics only. */
+#include <sys/prctl.h>
+static int g_waitlog = -1;
+static char g_waitlog_filter[32];
+typedef struct { uint32_t ret, obj, arg, n; uint8_t kind; uint64_t total, max; } tm_waitstat;
+#define WAITSTATS 24
+static __thread tm_waitstat t_ws[WAITSTATS];
+static __thread uint64_t t_ws_last;
+static int tm_waitlog_on(void) {
+    if (__builtin_expect(g_waitlog < 0, 0)) {
+        const char *e = getenv("TM_WAIT_LOG");
+        if (e && *e && strcmp(e, "0")) { snprintf(g_waitlog_filter, sizeof g_waitlog_filter, "%s", e); g_waitlog = 1; }
+        else g_waitlog = 0;
+    }
+    return g_waitlog;
+}
+/* Guest return addresses up the frame pointer chain, for the diagnostics below. */
+void tm_guest_bt(char *out, size_t cap) {
+    uint32_t bp = g_ebp, sp = g_esp;
+    size_t k = 0;
+    out[0] = 0;
+    for (int i = 0; i < 10 && k + 10 < cap; i++) {
+        if (bp < sp || bp - sp > 0x40000u || (bp & 3)) break;
+        uint32_t ra = rd32(bp + 4), nb = rd32(bp);
+        k += (size_t)snprintf(out + k, cap - k, " %08X", ra);
+        if (nb <= bp) break;
+        bp = nb;
+    }
+}
+/* Handles on which a watched thread waited for long: from then on, every SetEvent, PulseEvent,
+ * ResetEvent and overlapped completion on them is logged with its caller. */
+static uint32_t g_evlog_h[4];
+static int g_evlog_lines;
+void tm_eventlog(const char *what, uint32_t h, int info) {
+    if (g_waitlog <= 0 || !h) return;
+    if (h != g_evlog_h[0] && h != g_evlog_h[1] && h != g_evlog_h[2] && h != g_evlog_h[3]) return;
+    if (__atomic_add_fetch(&g_evlog_lines, 1, __ATOMIC_RELAXED) > 600) return;
+    char bt[128], name[20] = "";
+    tm_guest_bt(bt, sizeof bt);
+    prctl(PR_GET_NAME, name, 0, 0, 0);
+    TM_INFO("event: %s h=%X info=%d by %s ret=%08X bt=%s", what, h, info, name, rd32(g_esp), bt);
+}
+static void tm_waitlog_add(int kind, uint32_t ret, uint32_t obj, uint32_t arg, uint64_t t0) {
+    uint64_t now = tm_now_ns(), d = now - t0;
+    if (d >= 300000000ull) {
+        char name[20] = "";
+        prctl(PR_GET_NAME, name, 0, 0, 0);
+        if (!strcmp(g_waitlog_filter, "all") || strstr(name, g_waitlog_filter)) {
+            char bt[128];
+            tm_guest_bt(bt, sizeof bt);
+            TM_INFO("wait: long %s %c ret=%08X obj=%08X arg=%u took %u ms bt=%s", name, kind, ret, obj, arg,
+                    (unsigned)(d / 1000000), bt);
+            if (kind == 'W' || kind == 'T') {
+                for (int i = 0; i < 4; i++) {
+                    if (g_evlog_h[i] == obj) break;
+                    if (!g_evlog_h[i]) { g_evlog_h[i] = obj; break; }
+                }
+            }
+        }
+    }
+    tm_waitstat *s = &t_ws[WAITSTATS - 1];
+    for (int i = 0; i < WAITSTATS; i++) {
+        if (!t_ws[i].n || (t_ws[i].kind == kind && t_ws[i].ret == ret)) { s = &t_ws[i]; break; }
+    }
+    if (!s->n) { s->kind = (uint8_t)kind; s->ret = ret; s->total = s->max = 0; }
+    s->n++; s->obj = obj; s->arg = arg; s->total += d;
+    if (d > s->max) s->max = d;
+    if (!t_ws_last) t_ws_last = now;
+    if (now - t_ws_last < 5000000000ull) return;
+    char name[20] = "";
+    prctl(PR_GET_NAME, name, 0, 0, 0);
+    if (!strcmp(g_waitlog_filter, "all") || strstr(name, g_waitlog_filter)) {
+        for (int i = 0; i < WAITSTATS && t_ws[i].n; i++) {
+            if (t_ws[i].total < 20000000ull) continue;
+            TM_INFO("wait: %s %c ret=%08X obj=%08X arg=%u n=%u total=%u ms max=%u ms over %u ms", name, t_ws[i].kind,
+                    t_ws[i].ret, t_ws[i].obj, t_ws[i].arg, t_ws[i].n, (unsigned)(t_ws[i].total / 1000000),
+                    (unsigned)(t_ws[i].max / 1000000), (unsigned)((now - t_ws_last) / 1000000));
+        }
+    }
+    memset(t_ws, 0, sizeof t_ws);
+    t_ws_last = now;
+}
+
 extern int tm_machine_held(void);
+static uint32_t tm_wait_multiple_impl(uint32_t n, const uint32_t *hs, int all, uint32_t ms);
 uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
+    if (!tm_waitlog_on()) return tm_wait_multiple_impl(n, hs, all, ms);
+    uint64_t t0 = tm_now_ns();
+    uint32_t ret = rd32(g_esp), h0 = n ? hs[0] : 0;
+    uint32_t r = tm_wait_multiple_impl(n, hs, all, ms);
+    tm_waitlog_add(r == WAIT_TIMEOUT ? 'T' : 'W', ret, h0, ms, t0);   /* T: timed out, W: woken */
+    return r;
+}
+static uint32_t tm_wait_multiple_impl(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
     tm_object *objs[64];
     if (n == 0 || n > 64) return WAIT_FAILED;
     for (uint32_t i = 0; i < n; i++) {
@@ -619,7 +719,14 @@ uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms) 
             tm_sync_lock();
             continue;
         }
-        if (!tm_sync_wait_keys((const void *const *)objs, (int)n, ms, start)) { /* timed out: one last check */
+        tm_sync_set_wait_all(all);
+        int woke = tm_sync_wait_keys((const void *const *)objs, (int)n, ms, start);
+        const void *pulse = tm_sync_take_pulse();
+        if (pulse && !all) {              /* released by PulseEvent or SetEvent: the wait is satisfied whatever the event's state now */
+            for (uint32_t i = 0; i < n; i++) if (objs[i] == pulse) { result = i; break; }
+            if (result != WAIT_TIMEOUT) break;
+        }
+        if (!woke) { /* timed out: one last check */
             if (!all) { for (uint32_t i = 0; i < n; i++) if (objs[i] && try_acquire(objs[i])) { result = i; break; } }
             break;
         }
@@ -683,6 +790,8 @@ static void cs_enter(uint32_t cs) {
         return;
     }
     uint32_t *waiters_p = (uint32_t *)G2H(cs + 16);
+    uint64_t wl0 = tm_waitlog_on() ? tm_now_ns() : 0;
+    uint32_t wl_owner = wl0 ? __atomic_load_n(owner_p, __ATOMIC_RELAXED) : 0;   /* who held it */
     for (;;) {
         zero = 0;
         if (__atomic_compare_exchange_n(owner_p, &zero, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
@@ -706,6 +815,7 @@ static void cs_enter(uint32_t cs) {
         tm_sync_unlock();
         if (held) tm_machine_lock();
     }
+    if (wl0) tm_waitlog_add('C', rd32(g_esp), cs, wl_owner, wl0);
     wr32(cs + 8, 1);
     wr32(cs + 4, 0);
 }
@@ -808,13 +918,37 @@ static void shim_SuspendThread(void) {
 }
 static void shim_GetExitCodeThread(void) { int ok; uint32_t c = tm_thread_exit_code(ARG(0), &ok); if (ok && ARG(1)) wr32(ARG(1), c); RET(ok, 2); }
 static void shim_GetThreadId(void) { RET(tm_thread_handle_tid(ARG(0)), 1); }
+/* BSR_STREAM_POLL_MS=<1..99>: the game's texture streaming is two threads that poll each other.
+ * "File Streaming" sleeps 100 ms whenever its queue is empty, and "ContentStreamingManager"
+ * hands it at most five textures, waits for them, then sleeps 100 ms too. A request therefore
+ * waits up to 100 ms before it is even looked at, and textures stay blurred for most of a minute
+ * after a load. With the setting, the idle sleep of the first thread becomes <n> ms and the
+ * pause of the second one 5*<n> ms (at most 100). Only those two call sites of the GOG
+ * executable are touched, and only when the bytes before the return address are the expected
+ * call through the import table. */
+static int g_stream_poll = -1;
+static uint32_t stream_poll_ms(uint32_t ms, uint32_t ret) {
+    if (__builtin_expect(g_stream_poll < 0, 0)) {
+        const char *e = getenv("BSR_STREAM_POLL_MS");
+        int v = e && *e ? atoi(e) : 0;
+        g_stream_poll = v > 0 && v < 100 ? v : 0;
+        if (g_stream_poll) TM_INFO("texture streaming: polling every %d ms (BSR_STREAM_POLL_MS)", g_stream_poll);
+    }
+    if (!g_stream_poll || ms != 100) return ms;
+    if (ret != 0x10DAD3E6u && ret != 0x10C75464u) return ms;
+    if (rd32(ret - 6) != 0x618C15FFu || (rd32(ret - 4) >> 16) != 0x114Cu) return ms;   /* call [Sleep] */
+    uint32_t n = ret == 0x10DAD3E6u ? (uint32_t)g_stream_poll : (uint32_t)g_stream_poll * 5u;
+    return n > 100 ? 100 : n;
+}
 static void shim_Sleep(void) {
-    uint32_t ms = ARG(0);
+    uint32_t ms = stream_poll_ms(ARG(0), rd32(g_esp));
     int held = tm_machine_held();
     if (ms == 0) { if (held) tm_machine_yield(); else sched_yield(); RET(0, 1); }
+    uint64_t wl0 = tm_waitlog_on() ? tm_now_ns() : 0;
     if (held) tm_machine_unlock();
     { struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
     if (held) tm_machine_lock();
+    if (wl0) tm_waitlog_add('S', rd32(g_esp), 0, ms, wl0);
     RET(0, 1);
 }
 static void shim_SleepEx(void) {

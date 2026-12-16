@@ -353,6 +353,8 @@ extern "C" void acLoadCustomVulkanDriver(const char* tempDir) {
     }
 }
 
+extern "C" void acFrameGenBootOk(void);
 extern "C" void tmMarkVulkanBootOk(void) {
     acMarkVulkanBootOk();
+    acFrameGenBootOk();
 }

@@ -27,9 +27,10 @@ pub enum HelperId {
     CodeTableSlots = 14,
     X87Recenter = 15,
     LockRmw = 16,
+    CalleeSaved = 17,
 }
 
-pub const HELPER_COUNT: usize = 17;
+pub const HELPER_COUNT: usize = 18;
 
 pub fn helper_address(id: u16) -> Option<u64> {
     let ptr: usize = match id {
@@ -50,6 +51,7 @@ pub fn helper_address(id: u16) -> Option<u64> {
         14 => crate::ac_jit_code_table_slots() as usize,
         15 => ac_jit_x87_recenter as *const () as usize,
         16 => ac_jit_lock_rmw as *const () as usize,
+        17 => ac_jit_callee_saved_violation as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -62,6 +64,8 @@ pub unsafe extern "C" fn ac_jit_x87_recenter(c: *mut RecompCpu) {
 
 extern "C" {
     pub fn tm_machine_yield() -> i32;
+    #[cfg(target_os = "android")]
+    pub fn tm_now_ns_fast() -> u64;
     pub fn ac_jit_fatal_unimpl(va: u32, desc: *const core::ffi::c_char) -> !;
 }
 
@@ -446,6 +450,13 @@ pub unsafe extern "C" fn ac_jit_cpuid(c: *mut RecompCpu) {
         cpu.c_eax = 0x00000F29;
         cpu.c_ebx = 0x00040800;
         cpu.c_edx = (1 << 0) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26);
+        // BSR_CPUID_EDX_CLEAR=<hex mask> (diagnostics): hide feature bits, to make a library
+        // that picks its code paths from CPUID take another one (bink2w32.dll has scalar,
+        // SSE and SSE3 variants of its audio transform; 2000000 hides SSE).
+        static EDX_CLEAR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        cpu.c_edx &= !*EDX_CLEAR.get_or_init(|| {
+            std::env::var("BSR_CPUID_EDX_CLEAR").ok().and_then(|s| u32::from_str_radix(s.trim(), 16).ok()).unwrap_or(0)
+        });
     } else if leaf == 0x80000000 {
         cpu.c_eax = 0x80000001;
     }
@@ -454,9 +465,14 @@ pub unsafe extern "C" fn ac_jit_cpuid(c: *mut RecompCpu) {
 /// Virtual 1 GHz RDTSC via CLOCK_MONOTONIC (matching `guest_prelude.h`).
 #[no_mangle]
 pub unsafe extern "C" fn ac_jit_rdtsc(c: *mut RecompCpu) {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-    let ticks = (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64);
+    #[cfg(target_os = "android")]
+    let ticks = tm_now_ns_fast();
+    #[cfg(not(target_os = "android"))]
+    let ticks = {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64)
+    };
     let cpu = &mut *c;
     cpu.c_eax = ticks as u32;
     cpu.c_edx = (ticks >> 32) as u32;
@@ -685,6 +701,24 @@ pub unsafe extern "C" fn ac_jit_yield_check(_c: *mut RecompCpu) {
 }
 
 #[no_mangle]
+/// Diagnostics (`AC_JIT_CHECK_CALLEE_SAVED=1`): a guest call returned with EBX/ESI/EDI/EBP
+/// changed (mask bits 0..3). The x86 conventions (cdecl, stdcall, thiscall, fastcall) all keep
+/// them, so outside of compiler helpers such as `__SEH_prolog4` this is a translation fault.
+/// The first 200 distinct call sites are reported.
+pub unsafe extern "C" fn ac_jit_callee_saved_violation(c: *mut RecompCpu, target: u32, ret: u32, mask: u32) {
+    static SEEN: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut seen) = SEEN.lock() else { return };
+    if seen.len() >= 200 || seen.contains(&(target, ret)) {
+        return;
+    }
+    seen.push((target, ret));
+    let cpu = &*c;
+    eprintln!(
+        "ac_jit callee-saved changed: call {target:08x} returning to {ret:08x} mask {mask:x} (1 ebx 2 esi 4 edi 8 ebp) now ebx={:08x} esi={:08x} edi={:08x} ebp={:08x} esp={:08x}",
+        cpu.c_ebx, cpu.c_esi, cpu.c_edi, cpu.c_ebp, cpu.c_esp
+    );
+}
+
 pub unsafe extern "C" fn ac_jit_unimpl(c: *mut RecompCpu, pc: u32, mnemonic_id: u32) -> ! {
     let _ = c;
     let msg = format!("unimplemented x86 instruction mnemonic_id={mnemonic_id} at 0x{pc:08X}\0");

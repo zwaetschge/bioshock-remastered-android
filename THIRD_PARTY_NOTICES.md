@@ -26,6 +26,9 @@ To run the prebuilt clean-room **Lazy-JIT APK**, or to build your own **Self-Bui
 | [pcrecomp](https://github.com/sp00nznet/pcrecomp) (`runtime/recomp32` headers) | `35548b8` | MIT |
 | [dxvk-native](https://github.com/Joshua-Ashton/dxvk-native) (Direct3D 11 + DXGI → Vulkan) | `native-1.9.2b` (`c8dc91fa`) | zlib/libpng |
 | [libadrenotools](https://github.com/bylaws/libadrenotools) (optional Adreno custom Vulkan driver loader) | pinned | MIT |
+| [lsfg-vk-android](https://github.com/GameNative/lsfg-vk-android) (optional frame generation engine, `libbsrframegen.so`; with its `dxbc`, `pe-parse`, `toml11` and `volk` submodules) | `437208aa` | MIT (dxbc: zlib/libpng) |
+
+The engine contains no shader of *Lossless Scaling*. They are read at run time from the user's own `Lossless.dll`, which is never bundled or downloaded.
 
 ## Optional runtime Vulkan drivers (not bundled)
 

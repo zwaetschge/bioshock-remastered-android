@@ -260,6 +260,7 @@ static uint64_t g_key_down_ns[256];
 static uint8_t g_key_up_pending[256];
 static pthread_mutex_t g_hold_mu = PTHREAD_MUTEX_INITIALIZER;
 static void key_apply(int vk, int down);
+static void tm_input_game_key(int vk, int down);
 
 static void key_flush_releases(void) {
     int due[16], n = 0;
@@ -272,6 +273,9 @@ static void key_flush_releases(void) {
 }
 
 void tm_input_key(int vk, int down) {
+    /* TM_KEY_GAME (0x100) set: the key is for the game, whatever it is. The touch pad sends F8 / F9
+     * (QuickSave / QuickLoad) that way; without the flag F8..F12 are the diagnostics below. */
+    if (vk & 0x100) { tm_input_game_key(vk & 0xFF, down); return; }
     if (vk == 0x7B) {                               /* F12: dump one frame's render targets (diagnostics) */
         if (down && tm_gfx_capture_request) tm_gfx_capture_request();
         return;
@@ -292,6 +296,10 @@ void tm_input_key(int vk, int down) {
         if (down) tm_memdump_request();
         return;
     }
+    tm_input_game_key(vk, down);
+}
+
+static void tm_input_game_key(int vk, int down) {
     if (vk < 0 || vk > 255) return;
     key_flush_releases();
     pthread_mutex_lock(&g_hold_mu);

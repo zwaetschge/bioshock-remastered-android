@@ -4,14 +4,38 @@
 use crate::arena::{CodeTable, WxArena};
 use crate::cpu::AcJitFn;
 use crate::helpers::HELPER_COUNT;
-use crate::lower::{patch_relocs, CompiledCode};
+use crate::lower::{lighten_fences, patch_relocs, CompiledCode};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
+/// Guest ranges whose translations never come from, nor go to, the disk cache: the runtime
+/// patches or overrides guest code there (`ac_jit_set_uncached_range`, up to 32 ranges, before init).
+const UNCACHED_MAX: usize = 32;
+#[allow(clippy::declare_interior_mutable_const)]
+const RANGE_ZERO: AtomicU32 = AtomicU32::new(0);
+static UNCACHED_LO: [AtomicU32; UNCACHED_MAX] = [RANGE_ZERO; UNCACHED_MAX];
+static UNCACHED_HI: [AtomicU32; UNCACHED_MAX] = [RANGE_ZERO; UNCACHED_MAX];
+static UNCACHED_N: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_uncached_range(lo: u32, hi: u32) {
+    let i = UNCACHED_N.fetch_add(1, Ordering::Relaxed) as usize;
+    if i < UNCACHED_MAX {
+        UNCACHED_LO[i].store(lo, Ordering::Relaxed);
+        UNCACHED_HI[i].store(hi, Ordering::Relaxed);
+    }
+}
+
+fn is_uncached(va: u32) -> bool {
+    (0..UNCACHED_MAX).any(|i| {
+        va >= UNCACHED_LO[i].load(Ordering::Relaxed) && va < UNCACHED_HI[i].load(Ordering::Relaxed)
+    })
+}
+
 const CACHE_MAGIC: &[u8; 8] = b"BSR00001";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH_BODY: u32 = 1;
@@ -93,7 +117,7 @@ pub fn load_from_reader<R: Read>(
         } else {
             main_table
         };
-        if dst_table.get(va).is_some() {
+        if is_uncached(va) || dst_table.get(va).is_some() {
             continue;
         }
         let mut relocs = Vec::with_capacity(reloc_count);
@@ -105,6 +129,7 @@ pub fn load_from_reader<R: Read>(
         if patch_relocs(&mut code_buf, &relocs).is_err() {
             break;
         }
+        lighten_fences(va, &mut code_buf);
         let Ok(ptr) = arena.emit(&code_buf) else {
             break;
         };
@@ -224,6 +249,9 @@ impl DiskCache {
     }
 
     pub fn append(&self, va: u32, flags: u32, unpatched: &CompiledCode) {
+        if is_uncached(va) {
+            return;
+        }
         let Ok(mut guard) = self.writer.lock() else {
             return;
         };

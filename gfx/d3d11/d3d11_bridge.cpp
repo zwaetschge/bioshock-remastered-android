@@ -15,6 +15,9 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include <time.h>
 #include <vector>
 #ifdef __ANDROID__
@@ -909,8 +912,92 @@ CTX_SET_SHADER(ctx_HSSetShader, HSSetShader, ID3D11HullShader)
 CTX_SET_SHADER(ctx_DSSetShader, DSSetShader, ID3D11DomainShader)
 CTX_SET_SHADER(ctx_CSSetShader, CSSetShader, ID3D11ComputeShader)
 static inline void draw_audio_yield(void) { static uint32_t c; if ((++c & 15u) == 0) tm_machine_yield(); }
-static void ctx_DrawIndexed(void) { if (g_sprite_log) sprite_probe(N<ID3D11DeviceContext>(ARG(0)), ARG(1)); CAP_DRAW("DrawIndexed"); lazy_pre_draw(LAZY_INDEXED, ARG(1), ARG(2), (INT)ARG(3), 1, 0); N<ID3D11DeviceContext>(ARG(0))->DrawIndexed(ARG(1), ARG(2), (INT)ARG(3)); draw_audio_yield(); RET(0, 4); }
-static void ctx_Draw(void) { CAP_DRAW("Draw"); lazy_pre_draw(LAZY_DRAW, ARG(1), ARG(2), 0, 1, 0); N<ID3D11DeviceContext>(ARG(0))->Draw(ARG(1), ARG(2)); draw_audio_yield(); RET(0, 3); }
+// ---- BSR_DIAG_VIDEO=1 (diagnostics) ----------------------------------------------------
+// The movie player maps a dynamic texture with WRITE_DISCARD, lets BinkCopyToBuffer fill it
+// and draws it with VSMain/PSMain. Logs what the game left in such a texture at Unmap and
+// the state of the draws that sample it (the first eight of each, then one in 120).
+extern "C" int tm_map_peek(uint32_t res, uint32_t sub, uint32_t* gbuf, uint32_t* total);
+static int g_vid_diag = -1;
+static ID3D11Resource* g_vid_tex;      // last dynamic texture the game unmapped (compared only, never used)
+static uint32_t g_vid_unmaps, g_vid_draws;
+static inline bool vid_diag_on(void) { if (g_vid_diag < 0) { const char* e = getenv("BSR_DIAG_VIDEO"); g_vid_diag = e && *e == '1'; } return g_vid_diag != 0; }
+static void vid_diag_unmap(ID3D11Resource* r, uint32_t gres, uint32_t sub) {
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN; r->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return;
+    D3D11_TEXTURE2D_DESC td{}; static_cast<ID3D11Texture2D*>(r)->GetDesc(&td);
+    if (td.Usage != D3D11_USAGE_DYNAMIC) return;
+    g_vid_tex = r;
+    uint32_t n = g_vid_unmaps++;
+    if (n >= 8 && n % 120) return;
+    uint32_t gbuf = 0, total = 0;
+    if (!tm_map_peek(gres, sub, &gbuf, &total) || !gbuf) { TM_INFO("video diag: unmap #%u of tex %08X %ux%u fmt %u: no staging buffer", n, gres, td.Width, td.Height, (unsigned)td.Format); return; }
+    const uint8_t* p = (const uint8_t*)G2H(gbuf);
+    uint32_t pitch = td.Height ? total / td.Height : 0;
+    uint32_t samples = 0, lit = 0, mx = 0, amin = 255, amax = 0, centre[4] = {};
+    if (td.Width && pitch >= td.Width * 4) {
+        for (uint32_t y = 0; y < td.Height; y += 8) for (uint32_t x = 0; x < td.Width; x += 8) {
+            const uint8_t* q = p + (size_t)y * pitch + (size_t)x * 4;
+            uint32_t m = q[0] > q[1] ? q[0] : q[1]; if (q[2] > m) m = q[2];
+            samples++; if (m > 8) lit++; if (m > mx) mx = m; if (q[3] < amin) amin = q[3]; if (q[3] > amax) amax = q[3];
+        }
+        const uint8_t* c = p + (size_t)(td.Height / 2) * pitch + (size_t)(td.Width / 2) * 4;
+        for (int i = 0; i < 4; i++) centre[i] = c[i];
+    }
+    TM_INFO("video diag: unmap #%u tex %08X %ux%u fmt %u bind %X, %u bytes (pitch %u): %u of %u sampled pixels lit, max %u, alpha %u..%u, centre %02X %02X %02X %02X, frame %u, from guest %08X",
+            n, gres, td.Width, td.Height, (unsigned)td.Format, td.BindFlags, total, pitch, lit, samples, mx, amin, amax, centre[0], centre[1], centre[2], centre[3], tm_gfx_present_count(), g_cur_func);
+}
+static void vid_diag_draw(ID3D11DeviceContext* c, const char* what, uint32_t count, uint32_t start) {
+    ID3D11ShaderResourceView* srv = nullptr; c->PSGetShaderResources(0, 1, &srv);
+    if (!srv) return;
+    ID3D11Resource* r = nullptr; srv->GetResource(&r);
+    D3D11_SHADER_RESOURCE_VIEW_DESC svd{}; srv->GetDesc(&svd); srv->Release();
+    bool hit = r == g_vid_tex; if (r) r->Release();
+    if (!hit) return;
+    uint32_t n = g_vid_draws++;
+    if (n >= 8 && n % 120) return;
+    char line[900]; int o = 0;
+    o += snprintf(line + o, sizeof line - o, "%s(%u, %u) srv fmt %u mips %u", what, count, start, (unsigned)svd.Format, svd.Texture2D.MipLevels);
+    D3D11_VIEWPORT vp[4]; UINT nvp = 4; c->RSGetViewports(&nvp, vp);
+    if (nvp) o += snprintf(line + o, sizeof line - o, " | vp %g,%g %gx%g z %g..%g", vp[0].TopLeftX, vp[0].TopLeftY, vp[0].Width, vp[0].Height, vp[0].MinDepth, vp[0].MaxDepth);
+    ID3D11RenderTargetView* rtv = nullptr; ID3D11DepthStencilView* dsv = nullptr; c->OMGetRenderTargets(1, &rtv, &dsv);
+    if (rtv) { ID3D11Resource* rr = nullptr; rtv->GetResource(&rr); D3D11_RESOURCE_DIMENSION d = D3D11_RESOURCE_DIMENSION_UNKNOWN; if (rr) rr->GetType(&d);
+        if (rr && d == D3D11_RESOURCE_DIMENSION_TEXTURE2D) { D3D11_TEXTURE2D_DESC td{}; static_cast<ID3D11Texture2D*>(rr)->GetDesc(&td); o += snprintf(line + o, sizeof line - o, " | rt %ux%u fmt %u", td.Width, td.Height, (unsigned)td.Format); }
+        if (rr) rr->Release(); rtv->Release(); }
+    else o += snprintf(line + o, sizeof line - o, " | NO render target");
+    o += snprintf(line + o, sizeof line - o, " dsv %d", dsv ? 1 : 0); if (dsv) dsv->Release();
+    ID3D11BlendState* bs = nullptr; FLOAT bf[4]; UINT mask = 0; c->OMGetBlendState(&bs, bf, &mask);
+    if (bs) { D3D11_BLEND_DESC bd; bs->GetDesc(&bd); auto& t = bd.RenderTarget[0];
+        o += snprintf(line + o, sizeof line - o, " | blend %d src %d dst %d srcA %d dstA %d wmask %X smask %X", t.BlendEnable, t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha, t.RenderTargetWriteMask, mask); bs->Release(); }
+    else o += snprintf(line + o, sizeof line - o, " | blend default smask %X", mask);
+    ID3D11DepthStencilState* dss = nullptr; UINT sref = 0; c->OMGetDepthStencilState(&dss, &sref);
+    if (dss) { D3D11_DEPTH_STENCIL_DESC dd; dss->GetDesc(&dd); o += snprintf(line + o, sizeof line - o, " | depth test %d write %d func %d stencil %d", dd.DepthEnable, dd.DepthWriteMask, dd.DepthFunc, dd.StencilEnable); dss->Release(); }
+    ID3D11RasterizerState* rs = nullptr; c->RSGetState(&rs);
+    if (rs) { D3D11_RASTERIZER_DESC rd; rs->GetDesc(&rd); o += snprintf(line + o, sizeof line - o, " | cull %d ccw %d clip %d scissor %d", rd.CullMode, rd.FrontCounterClockwise, rd.DepthClipEnable, rd.ScissorEnable);
+        if (rd.ScissorEnable) { D3D11_RECT sc[4]; UINT ns = 4; c->RSGetScissorRects(&ns, sc); if (ns) o += snprintf(line + o, sizeof line - o, " rect %ld,%ld-%ld,%ld", (long)sc[0].left, (long)sc[0].top, (long)sc[0].right, (long)sc[0].bottom); }
+        rs->Release(); }
+    ID3D11VertexShader* vs = nullptr; ID3D11PixelShader* ps = nullptr; c->VSGetShader(&vs, nullptr, nullptr); c->PSGetShader(&ps, nullptr, nullptr);
+    { std::lock_guard<std::mutex> l(g_reg_mu); auto iv = g_shader_code.find(vs); auto ip = g_shader_code.find(ps);
+      o += snprintf(line + o, sizeof line - o, " | vs %d B ps %d B", iv != g_shader_code.end() ? (int)iv->second.size() : -1, ip != g_shader_code.end() ? (int)ip->second.size() : -1); }
+    if (vs) vs->Release(); if (ps) ps->Release();
+    D3D11_PRIMITIVE_TOPOLOGY topo; c->IAGetPrimitiveTopology(&topo);
+    o += snprintf(line + o, sizeof line - o, " | topo %d vb0 %08X stride %u off %u", (int)topo, g_ia_vb[0].buf, g_ia_vb[0].stride, g_ia_vb[0].offset);
+    TM_INFO("video diag: draw #%u %s", n, line);
+    uint32_t gbuf = 0, total = 0, st = g_ia_vb[0].stride;
+    if (g_ia_vb[0].buf && st >= 8 && tm_map_peek(g_ia_vb[0].buf, 0, &gbuf, &total) && gbuf) {
+        o = 0; line[0] = 0;
+        for (uint32_t v = 0; v < 4 && v < count; v++) {
+            uint64_t off = (uint64_t)g_ia_vb[0].offset + (uint64_t)(start + v) * st;
+            if (off + st > total) break;
+            const float* f = (const float*)((const uint8_t*)G2H(gbuf) + off);
+            o += snprintf(line + o, sizeof line - o, " [");
+            for (uint32_t k = 0; k < st / 4 && k < 6; k++) o += snprintf(line + o, sizeof line - o, "%s%.4g", k ? " " : "", (double)f[k]);
+            o += snprintf(line + o, sizeof line - o, "]");
+        }
+        TM_INFO("video diag: draw #%u vertices%s", n, line);
+    }
+}
+static void ctx_DrawIndexed(void) { if (g_vid_tex) vid_diag_draw(N<ID3D11DeviceContext>(ARG(0)), "DrawIndexed", ARG(1), ARG(2)); if (g_sprite_log) sprite_probe(N<ID3D11DeviceContext>(ARG(0)), ARG(1)); CAP_DRAW("DrawIndexed"); lazy_pre_draw(LAZY_INDEXED, ARG(1), ARG(2), (INT)ARG(3), 1, 0); N<ID3D11DeviceContext>(ARG(0))->DrawIndexed(ARG(1), ARG(2), (INT)ARG(3)); draw_audio_yield(); RET(0, 4); }
+static void ctx_Draw(void) { if (g_vid_tex) vid_diag_draw(N<ID3D11DeviceContext>(ARG(0)), "Draw", ARG(1), ARG(2)); CAP_DRAW("Draw"); lazy_pre_draw(LAZY_DRAW, ARG(1), ARG(2), 0, 1, 0); N<ID3D11DeviceContext>(ARG(0))->Draw(ARG(1), ARG(2)); draw_audio_yield(); RET(0, 3); }
 static void ctx_DrawIndexedInstanced(void) { CAP_DRAW("DrawIndexedInstanced"); lazy_pre_draw(LAZY_INDEXED, ARG(1), ARG(3), (INT)ARG(4), ARG(2), ARG(5)); N<ID3D11DeviceContext>(ARG(0))->DrawIndexedInstanced(ARG(1), ARG(2), ARG(3), (INT)ARG(4), ARG(5)); draw_audio_yield(); RET(0, 6); }
 static void ctx_DrawInstanced(void) { CAP_DRAW("DrawInstanced"); lazy_pre_draw(LAZY_DRAW, ARG(1), ARG(3), 0, ARG(2), ARG(4)); N<ID3D11DeviceContext>(ARG(0))->DrawInstanced(ARG(1), ARG(2), ARG(3), ARG(4)); draw_audio_yield(); RET(0, 5); }
 static void ctx_DrawAuto(void) { CAP_DRAW("DrawAuto"); lazy_pre_draw(LAZY_UNKNOWN, 0, 0, 0, 0, 0); N<ID3D11DeviceContext>(ARG(0))->DrawAuto(); RET(0, 1); }
@@ -1228,6 +1315,7 @@ static void ctx_Unmap(void) {
         TM_WARN("ctx_Unmap NULL c=%p r=%p (gobj=%08X sub=%u from %08X)", (void*)c, (void*)r, ARG(1), ARG(2), g_cur_func);
         RET(0, 3);
     }
+    if (vid_diag_on()) vid_diag_unmap(r, ARG(1), ARG(2));
     tm_map_flush(ARG(1), ARG(2));
     c->Unmap(r, ARG(2));
     RET(0, 3);
@@ -1614,6 +1702,9 @@ static void out_GetDisplayModeList(void) { auto* o = N<IDXGIOutput>(ARG(0)); UIN
 static void out_FindClosestMatchingMode(void) { auto* o = N<IDXGIOutput>(ARG(0)); HRESULT hr = o->FindClosestMatchingMode((DXGI_MODE_DESC*)G2H(ARG(1)), (DXGI_MODE_DESC*)G2H(ARG(2)), as_unknown(ARG(3))); RET((uint32_t)hr, 4); }
 static void out_ok1(void) { RET(HR_OK, 1); }
 static void out_ok2(void) { RET(HR_OK, 2); }
+/* IDXGIOutput::TakeOwnership(this, IUnknown *pDevice, BOOL Exclusive): three arguments. With two,
+   the fullscreen path of the GOG BioshockHD.exe returned with ESP 4 bytes short and lost EBX/ESI/EDI. */
+static void out_ok3(void) { RET(HR_OK, 3); }
 static void out_fail2(void) { RET(HR_FAIL, 2); }
 static void dxgidev_GetParent(void) {
     auto* d = N<IDXGIObject>(ARG(0));
@@ -1634,6 +1725,7 @@ struct GfxStats {
     uint64_t bytes_in = 0, bytes_out = 0;
     uint32_t lazy_whole[4] = {};                   // whole-buffer flushes: 0 unknown draw kind, 1 no index data, 2 no stride/layout, 3 other use
     uint64_t lazy_range_bytes = 0, lazy_whole_bytes = 0;
+    uint32_t not_lazy[4] = {};                     // maps of big buffers copied whole at Unmap: 0 binding/usage, 1 map type, 2 subresource, 3 table full
     struct Top { uint32_t res, total, n; uint64_t bytes; } top[32] = {};
     void note(uint32_t res, uint32_t total, uint64_t bytes) {
         int slot = -1, min_i = 0;
@@ -1664,12 +1756,16 @@ extern "C" void tm_gfx_set_max_fps(int fps) { g_fps_override.store(fps); }
  * Odin3 (Snapdragon 8 Elite) cpu0-5 run at 3.53 GHz, cpu6-7 at 4.32 GHz -- 22 % more for a frame
  * that needs 8.5 ms against a 120 fps budget of 8.3 ms.
  *   TM_PRIME (default 1): above 60 fps the thread binds itself to the CPUs with the highest
- *     maximum clock (only when those are not all CPUs anyway);
+ *     maximum clock (only when those are not all CPUs anyway); TM_PRIME=2 binds the render
+ *     thread and the Flash thread, which run one after the other, at any frame rate;
+ *     TM_PRIME=3 only the render thread (for BSR_HUD_OVERLAP=1, where both run together).
+ *     "setprop debug.bsr.prime 0|2|3" switches while the game runs;
  *   TM_ADPF (default 1): an Android performance hint session (Android 13+, libandroid,
  *     loaded at runtime) gets the frame budget as its target and every frame's work time,
  *     so the scheduler raises the clock before frames run late. */
 #ifdef __ANDROID__
 #include <dlfcn.h>
+#include <dirent.h>
 #include <sched.h>
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -1680,9 +1776,12 @@ typedef int (*adpf_update_t)(void*, int64_t);
 typedef int (*adpf_report_t)(void*, int64_t);
 adpf_update_t g_adpf_update; adpf_report_t g_adpf_report; void* g_adpf;
 int64_t g_adpf_target;
-void cpu_prime_bind() {
-    const char* e = getenv("TM_PRIME");
-    if (e && *e == '0') return;
+void cpu_unbind(int tid) {
+    cpu_set_t set; CPU_ZERO(&set);
+    for (int i = 0; i < 64; i++) CPU_SET(i, &set);
+    sched_setaffinity(tid, sizeof set, &set);
+}
+void cpu_prime_bind(int tid = 0) {
     long best = 0, f[64]; int n = 0;
     for (; n < 64; n++) {
         char path[96]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", n);
@@ -1695,8 +1794,24 @@ void cpu_prime_bind() {
     cpu_set_t set; CPU_ZERO(&set); int k = 0;
     for (int i = 0; i < n; i++) if (f[i] == best) { CPU_SET(i, &set); k++; }
     if (best <= 0 || k == 0 || k == n) { TM_INFO("cpu: %d CPUs, no faster cluster to bind the render thread to", n); return; }
-    int r = sched_setaffinity(0, sizeof set, &set);
-    TM_INFO("cpu: render thread bound to the %d fastest of %d CPUs (%ld kHz)%s", k, n, best, r ? " -- failed" : "");
+    int r = sched_setaffinity(tid, sizeof set, &set);
+    TM_INFO("cpu: %s thread bound to the %d fastest of %d CPUs (%ld kHz)%s", tid ? "Flash" : "render", k, n, best, r ? " -- failed" : "");
+}
+int find_thread(const char* name) {
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return 0;
+    int found = 0;
+    while (dirent* de = readdir(d)) {
+        if (de->d_name[0] == '.') continue;
+        char path[64], comm[32] = ""; snprintf(path, sizeof path, "/proc/self/task/%.12s/comm", de->d_name);
+        FILE* fp = fopen(path, "r");
+        if (!fp) continue;
+        if (fgets(comm, sizeof comm, fp)) { comm[strcspn(comm, "\n")] = 0; if (!strcmp(comm, name)) found = atoi(de->d_name); }
+        fclose(fp);
+        if (found) break;
+    }
+    closedir(d);
+    return found;
 }
 void adpf_open(int64_t target_ns) {
     const char* e = getenv("TM_ADPF");
@@ -1720,8 +1835,23 @@ static void cpu_frame(uint64_t work_ns, int fps) {
     int64_t target = fps > 0 ? 1000000000ll / fps : 16666667ll;
     // The prime cores only for more than 60 fps: a 60 fps frame (~5 ms of work) fits the mid
     // cores, which run cooler (the panel drops to 60 Hz anyway once the device is warm).
-    static int bound;
-    if (!bound && fps > 60) { bound = 1; cpu_prime_bind(); }
+    static int bound; static int mode = -1; static uint32_t frames; static char last[PROP_VALUE_MAX];
+    if (mode < 0) { const char* e = getenv("TM_PRIME"); mode = e && *e >= '0' && *e <= '3' ? *e - '0' : 1; }
+    if (mode == 1 && !bound && fps > 60) { bound = 1; cpu_prime_bind(); }
+    bool place = ++frames == 300 && mode >= 2;      // the Flash thread exists by then
+    if (frames > 300 && (frames & 63) == 0) {
+        char v[PROP_VALUE_MAX] = "";
+        if (__system_property_get("debug.bsr.prime", v) > 0 && strcmp(v, last)) {
+            strcpy(last, v);
+            if (*v >= '0' && *v <= '3') { mode = *v - '0'; place = true; }
+        }
+    }
+    if (place) {
+        int flash = find_thread("Flash_Update");
+        if (mode >= 2) cpu_prime_bind(); else cpu_unbind(0);
+        if (flash) { if (mode == 2) cpu_prime_bind(flash); else cpu_unbind(flash); }
+        TM_INFO("cpu: placement mode %d", mode);
+    }
     if (!init) { init = 1; adpf_open(target); }
     if (!g_adpf) return;
     if (target != g_adpf_target) { g_adpf_update(g_adpf, target); g_adpf_target = target; }
@@ -1733,6 +1863,7 @@ static void cpu_frame(uint64_t, int) {}
 static uint64_t g_ft_sum_ns, g_ft_present_ns; static uint32_t g_ft_n; static uint32_t g_ft_hist[64];   /* 0.5 ms buckets */
 static uint64_t g_hb_t0, g_hb_work_ns, g_hb_pres_ns; static uint32_t g_hb_frames;
 extern "C" uint32_t __attribute__((weak)) tm_openal_take_queue_count(void);
+extern "C" void __attribute__((weak)) ac_jit_stats(uint64_t* compiled_out, uint64_t* cached_out);
 extern "C" uint32_t __attribute__((weak)) tm_openal_take_underrun_count(void);
 extern "C" uint32_t __attribute__((weak)) tm_free_region_take_calls(void);
 static void ft_add(uint64_t work_ns, uint64_t present_ns) {
@@ -1768,6 +1899,8 @@ static void stats_frame(void) {
     TM_INFO("gfx stats:   lazy flush: ranges %.0f KB/frame, whole buffers %.0f KB/frame (per frame: %.1f unknown draw, %.1f no index data, %.1f no stride/layout, %.1f other); index shadows %u buffers, %.1f MB",
             g_stats.lazy_range_bytes / f / 1024.0, g_stats.lazy_whole_bytes / f / 1024.0, g_stats.lazy_whole[0] / f, g_stats.lazy_whole[1] / f,
             g_stats.lazy_whole[2] / f, g_stats.lazy_whole[3] / f, (unsigned)g_ib_shadow.size(), g_ib_shadow_bytes / 1048576.0);
+    TM_INFO("gfx stats:   lazy buffers %d; maps of big buffers copied whole at Unmap, per frame: %.1f binding/usage, %.1f map type, %.1f subresource, %.1f table full",
+            g_lazy_count, g_stats.not_lazy[0] / f, g_stats.not_lazy[1] / f, g_stats.not_lazy[2] / f, g_stats.not_lazy[3] / f);
     TM_INFO("gfx stats:   queries per frame: %.1f begin, %.1f end, GetData %.1f ready / %.1f pending (%.2f flushes); occlusion results %.1f (%.1f non-zero, max %llu, mean %.0f)",
             g_qstat.begin / f, g_qstat.end / f, g_qstat.ok / f, g_qstat.pending / f, g_qstat.flushes / f, g_qstat.occ_ok / f, g_qstat.occ_nonzero / f,
             (unsigned long long)g_qstat.occ_max, g_qstat.occ_ok ? (double)g_qstat.occ_sum / g_qstat.occ_ok : 0.0);
@@ -1799,6 +1932,7 @@ static void stats_frame(void) {
 extern "C" void tmMarkVulkanBootOk(void);
 #endif
 extern "C" uint32_t tm_gfx_present_count(void) { return g_present_count.load(std::memory_order_relaxed); }
+#include "post_fx.inc"
 static HRESULT sc_Present_impl(IDXGISwapChain* s, uint32_t sync, uint32_t flags) {
     // TM_SYNC_INTERVAL overrides the game's choice (it presents with 0 = "as fast as
     // possible" by default). On Android the default is 1: the queue paces the game to
@@ -1819,11 +1953,14 @@ static HRESULT sc_Present_impl(IDXGISwapChain* s, uint32_t sync, uint32_t flags)
     // guest thread had it), reading files, creating D3D objects.
     static uint64_t frame_t0;
     if (tm_diag_on()) {
+        static uint64_t jit_last; uint64_t jit_n = 0, jit_c = 0;
+        if (ac_jit_stats) ac_jit_stats(&jit_n, &jit_c);
+        uint32_t translated = (uint32_t)(jit_n - jit_last); jit_last = jit_n;
         uint64_t t_in = tm_now_ns();
         uint64_t wait = tm_diag_take(0), io = tm_diag_take(1);
         if (frame_t0 && t_in - frame_t0 > (uint64_t)tm_diag_on() * 1000000ull)
-            TM_INFO("long frame %u: %.1f ms of work (waiting for the machine %.1f ms, file reads %.1f ms, %u objects created, %u draws)",
-                    tm_gfx_present_count(), (t_in - frame_t0) / 1e6, wait / 1e6, io / 1e6, g_frame_created, g_frame_draws);
+            TM_INFO("long frame %u: %.1f ms of work (waiting for the machine %.1f ms, file reads %.1f ms, %u objects created, %u draws, %u functions translated)",
+                    tm_gfx_present_count(), (t_in - frame_t0) / 1e6, wait / 1e6, io / 1e6, g_frame_created, g_frame_draws, translated);
     }
     g_frame_created = 0; g_frame_draws = 0;
     {
@@ -1832,6 +1969,7 @@ static HRESULT sc_Present_impl(IDXGISwapChain* s, uint32_t sync, uint32_t flags)
         if (cap_at > 0 && g_present_count.load(std::memory_order_relaxed) == (uint32_t)cap_at) g_cap_req = 1;
     }
     cap_frame_boundary(g_cap_ctx);
+    fx_present(s, g_cap_ctx);
     /* Present can wait for the display: let other guest threads run meanwhile.
      * The gate holds the frame while the app is paused or has no surface. */
     tm_machine_unlock();
@@ -2001,6 +2139,9 @@ static void obj_GetPrivateData(void) { RET(HR_FAIL, 4); }
 // such buffers persistently mapped, so the host pointer stays valid after Unmap).
 // Whenever a range cannot be determined, the whole buffer is copied as before.
 // TM_MAP_LAZY=0 turns this off.
+// The table of such buffers is large: the GOG build keeps more than sixteen dynamic
+// buffers of 64 KB and up, and the ones that found no slot (its 2 MB vertex and
+// index buffers among them) were copied whole at every Unmap, 520 MB per frame.
 namespace {
 struct MapRec {
     uint32_t gbuf = 0, cap = 0, total = 0; void* host = nullptr;
@@ -2009,15 +2150,39 @@ struct MapRec {
     uint32_t nfl = 0; struct { uint32_t lo, hi; } fl[6] = {};   // ranges already flushed since the last Unmap
 };
 std::unordered_map<uint64_t, MapRec> g_maps;
+// Highest subresource ever mapped, plus one, of each resource in g_maps: forgetting or
+// invalidating a resource then looks up its few entries instead of walking the whole table,
+// which took 14 % of the render thread (UpdateSubresource invalidates on every call).
+std::unordered_map<uint32_t, uint32_t> g_map_subs;
 std::mutex g_map_mu;
 inline uint64_t map_key(uint32_t res, uint32_t sub) { return ((uint64_t)res << 32) | sub; }
 struct LazyBuf { uint32_t res; MapRec* rec; };
-LazyBuf g_lazy[16];
+const int LAZY_MAX = 1024;                            // fixed arrays: draws read them without the lock
+LazyBuf g_lazy[LAZY_MAX];
+// Every draw asks, for each bound vertex buffer and for the index buffer, whether it is
+// lazy; most are static and are not. With 348 entries a linear search of g_lazy took
+// 17 % of the render thread, so the lookup goes through an open-addressing index of
+// g_lazy (at most a quarter full; rebuilt when an entry leaves, which is rare).
+const uint32_t LAZY_HASH = 4096;
+LazyBuf g_lazy_h[LAZY_HASH];
+inline uint32_t lazy_slot(uint32_t res) { return (res * 2654435761u) >> 20; }
+inline void lazy_index(uint32_t res, MapRec* rec) {
+    uint32_t i = lazy_slot(res);
+    while (g_lazy_h[i].res) i = (i + 1) & (LAZY_HASH - 1);
+    g_lazy_h[i].rec = rec; g_lazy_h[i].res = res;
+}
+inline void lazy_remove(uint32_t res) {
+    bool found = false;
+    for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) { g_lazy[i] = g_lazy[--g_lazy_count]; found = true; break; }
+    if (!found) return;
+    memset(g_lazy_h, 0, sizeof g_lazy_h);
+    for (int k = 0; k < g_lazy_count; k++) lazy_index(g_lazy[k].res, g_lazy[k].rec);
+}
 int g_lazy_enabled = -1;
 const uint32_t LAZY_MIN_BYTES = 64 * 1024;
 
 inline MapRec* lazy_find(uint32_t res) {
-    for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) return g_lazy[i].rec;
+    for (uint32_t i = lazy_slot(res); g_lazy_h[i].res; i = (i + 1) & (LAZY_HASH - 1)) if (g_lazy_h[i].res == res) return g_lazy_h[i].rec;
     return nullptr;
 }
 void lazy_copy(MapRec& m, uint64_t lo, uint64_t hi, int whole_reason = -1) {
@@ -2041,6 +2206,24 @@ inline void lazy_whole(MapRec& m, int reason = 3) { lazy_copy(m, 0, m.total, rea
 static void lazy_flush_all(uint32_t res) {
     if (!g_lazy_count) return;
     if (MapRec* m = lazy_find(res)) lazy_whole(*m);
+}
+// Smallest and largest index, the strip-cut value 0xFFFF left out.
+static void index_range16(const uint16_t* p, uint32_t n, uint32_t& mn, uint32_t& mx) {
+    uint32_t i = 0;
+#ifdef __aarch64__
+    static const bool simd = [] { const char* e = getenv("BSR_NO_LIGHT_RENDER"); return !(e && *e && *e != '0'); }();   // one switch to compare both
+    if (simd && n >= 16) {
+        uint16x8_t lo = vdupq_n_u16(0xFFFF), hi = vdupq_n_u16(0), one = vdupq_n_u16(1);
+        for (; i + 16 <= n; i += 16) {
+            uint16x8_t a = vld1q_u16(p + i), b = vld1q_u16(p + i + 8);
+            lo = vminq_u16(lo, vminq_u16(a, b));                            // a cut value never lowers the minimum
+            hi = vmaxq_u16(hi, vmaxq_u16(vaddq_u16(a, one), vaddq_u16(b, one)));   // + 1 turns it into 0: never raises the maximum
+        }
+        uint32_t l = vminvq_u16(lo), h = vmaxvq_u16(hi);
+        if (h) { if (l < mn) mn = l; if (h - 1 > mx) mx = h - 1; }
+    }
+#endif
+    for (; i < n; i++) { uint32_t v = p[i]; if (v == 0xFFFFu) continue; if (v < mn) mn = v; if (v > mx) mx = v; }
 }
 static void lazy_pre_draw_slow(int kind, uint32_t count, uint32_t start, int32_t base_vertex, uint32_t inst_count, uint32_t start_inst) {
     // Which of the bound buffers are lazy at all?
@@ -2076,7 +2259,7 @@ static void lazy_pre_draw_slow(int kind, uint32_t count, uint32_t start, int32_t
             }
             if (idx && ihi <= ibtotal) {
                 uint32_t mn = 0xFFFFFFFFu, mx = 0;
-                if (isz == 2) { const uint16_t* p = (const uint16_t*)(idx + ilo); for (uint32_t i = 0; i < count; i++) { uint32_t v = p[i]; if (v == 0xFFFFu) continue; if (v < mn) mn = v; if (v > mx) mx = v; } }
+                if (isz == 2) index_range16((const uint16_t*)(idx + ilo), count, mn, mx);
                 else          { const uint32_t* p = (const uint32_t*)(idx + ilo); for (uint32_t i = 0; i < count; i++) { uint32_t v = p[i]; if (v == 0xFFFFFFFFu) continue; if (v < mn) mn = v; if (v > mx) mx = v; } }
                 if (mn <= mx) { vmin = (int64_t)base_vertex + mn; vmax = (int64_t)base_vertex + mx; known = true; }
             }
@@ -2104,9 +2287,11 @@ static void lazy_pre_draw_slow(int kind, uint32_t count, uint32_t start, int32_t
 }
 extern "C" uint32_t tm_map_begin(uint32_t res, uint32_t sub, void* host, uint32_t total, uint32_t type, int is_buffer) {
     std::lock_guard<std::mutex> l(g_map_mu);
-    MapRec& m = g_maps[map_key(res, sub)];
+    MapRec* known = sub == 0 && g_lazy_count ? lazy_find(res) : nullptr;       // the busy buffers: no hash tables
+    MapRec& m = known ? *known : g_maps[map_key(res, sub)];
+    if (!m.gbuf) { uint32_t& subs = g_map_subs[res]; if (sub >= subs) subs = sub + 1; }
     bool append = type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE;
-    if (type != D3D11_MAP_READ) ib_shadow_drop(res);   // written through Map from now on: the staging copy is the mirror
+    if (!known && type != D3D11_MAP_READ) ib_shadow_drop(res);   // written through Map from now on: the staging copy is the mirror
     // A lazily flushed buffer that is suddenly used another way gets its pending data first.
     if (m.lazy && m.dirty && (!append || m.cap < total)) lazy_whole(m);
     if (m.gbuf && m.cap < total) { tm_gfree(m.gbuf); m.gbuf = 0; m.valid = false; }
@@ -2123,11 +2308,13 @@ extern "C" uint32_t tm_map_begin(uint32_t res, uint32_t sub, void* host, uint32_
     m.valid = true;
     if (g_lazy_enabled < 0) { const char* e = getenv("TM_MAP_LAZY"); g_lazy_enabled = !(e && *e == '0'); }
     bool want_lazy = g_lazy_enabled && (is_buffer & 2) && append && sub == 0 && total >= LAZY_MIN_BYTES;
-    if (want_lazy && !m.lazy && g_lazy_count < 16) { g_lazy[g_lazy_count].res = res; g_lazy[g_lazy_count].rec = &m; g_lazy_count++; m.lazy = true; }
+    if (want_lazy && !m.lazy && g_lazy_count < LAZY_MAX) { g_lazy[g_lazy_count].res = res; g_lazy[g_lazy_count].rec = &m; g_lazy_count++; lazy_index(res, &m); m.lazy = true; }
     if (!want_lazy && m.lazy) {                       // falls back to copy-at-Unmap
-        for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) { g_lazy[i] = g_lazy[--g_lazy_count]; break; }
+        lazy_remove(res);
         m.lazy = false; m.dirty = false;
     }
+    if (!m.lazy && g_lazy_enabled && (is_buffer & 1) && total >= LAZY_MIN_BYTES && type != D3D11_MAP_READ)
+        g_stats.not_lazy[!(is_buffer & 2) ? 0 : !append ? 1 : sub ? 2 : 3]++;
     return m.gbuf;
 }
 // Does the bridge hold the current contents of this (staging texture) subresource?
@@ -2138,6 +2325,8 @@ extern "C" int tm_map_shadow_valid(uint32_t res, uint32_t sub) {
 }
 extern "C" void tm_map_flush(uint32_t res, uint32_t sub) {
     std::lock_guard<std::mutex> l(g_map_mu);
+    if (MapRec* k = sub == 0 && g_lazy_count ? lazy_find(res) : nullptr)
+        if (k->lazy && k->write && k->host) { k->dirty = true; k->nfl = 0; g_stats.note(res, k->total, 0); return; }
     auto it = g_maps.find(map_key(res, sub));
     if (it == g_maps.end()) return;
     MapRec& m = it->second;
@@ -2146,13 +2335,24 @@ extern "C" void tm_map_flush(uint32_t res, uint32_t sub) {
     m.host = nullptr;
     if (!m.persistent) { tm_gfree(m.gbuf); g_maps.erase(it); }
 }
+// Diagnostics: the staging buffer of a mapped (or persistently mirrored) subresource.
+extern "C" int tm_map_peek(uint32_t res, uint32_t sub, uint32_t* gbuf, uint32_t* total) {
+    std::lock_guard<std::mutex> l(g_map_mu);
+    auto it = g_maps.find(map_key(res, sub));
+    if (it == g_maps.end() || !it->second.gbuf) return 0;
+    *gbuf = it->second.gbuf; *total = it->second.total;
+    return 1;
+}
 // The resource was written on the GPU side (UpdateSubresource / Copy*): a kept
 // staging copy no longer mirrors it, so the next NO_OVERWRITE map re-reads it.
 extern "C" void tm_map_invalidate(uint32_t res) {
     std::lock_guard<std::mutex> l(g_map_mu);
     ib_shadow_drop(res);
-    if (g_maps.empty()) return;
-    for (auto it = g_maps.begin(); it != g_maps.end(); ++it) if ((uint32_t)(it->first >> 32) == res) {
+    auto ns = g_map_subs.find(res);
+    if (ns == g_map_subs.end()) return;
+    for (uint32_t sub = 0; sub < ns->second; sub++) {
+        auto it = g_maps.find(map_key(res, sub));
+        if (it == g_maps.end()) continue;
         if (it->second.lazy) lazy_whole(it->second);  // what the game wrote before goes in first
         it->second.valid = false; it->second.dirty = false;
     }
@@ -2160,14 +2360,19 @@ extern "C" void tm_map_invalidate(uint32_t res) {
 // Last reference to the resource is gone: drop its staging buffers.
 extern "C" void tm_map_forget(uint32_t res) {
     std::lock_guard<std::mutex> l(g_map_mu);
-    for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) { g_lazy[i] = g_lazy[--g_lazy_count]; break; }
+    lazy_remove(res);
     g_layout_info.erase(res);
     g_query_info.erase(res);
     ib_shadow_drop(res);
-    for (auto it = g_maps.begin(); it != g_maps.end();) {
-        if ((uint32_t)(it->first >> 32) == res) { if (it->second.gbuf) tm_gfree(it->second.gbuf); it = g_maps.erase(it); }
-        else ++it;
+    auto ns = g_map_subs.find(res);
+    if (ns == g_map_subs.end()) return;
+    for (uint32_t sub = 0; sub < ns->second; sub++) {
+        auto it = g_maps.find(map_key(res, sub));
+        if (it == g_maps.end()) continue;
+        if (it->second.gbuf) tm_gfree(it->second.gbuf);
+        g_maps.erase(it);
     }
+    g_map_subs.erase(ns);
 }
 
 // ---------------------------------------------------------------- float watch

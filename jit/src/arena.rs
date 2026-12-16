@@ -92,6 +92,29 @@ impl CodeTable {
         self.fallback.lock().unwrap().get(&target).copied()
     }
 
+    /// Diagnostics: the entry with the highest host address at or below `host_pc`
+    /// (guest VA, host start). Lock-free except for a `try_lock` of the fallback map.
+    pub fn nearest_below(&self, host_pc: usize) -> Option<(u32, usize)> {
+        let mut best: Option<(u32, usize)> = None;
+        let mut consider = |va: u32, p: usize| {
+            if p != 0 && p <= host_pc && best.map_or(true, |(_, b)| p > b) {
+                best = Some((va, p));
+            }
+        };
+        for slot in self.slots.iter() {
+            let va = slot.target.load(Ordering::Relaxed);
+            if va != 0 {
+                consider(va, slot.fn_ptr.load(Ordering::Relaxed) as usize);
+            }
+        }
+        if let Ok(map) = self.fallback.try_lock() {
+            for (va, f) in map.iter() {
+                consider(*va, *f as usize);
+            }
+        }
+        best
+    }
+
     pub fn insert(&self, target: u32, func: AcJitFn) {
         if target == 0 {
             return;

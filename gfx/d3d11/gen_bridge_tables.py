@@ -89,7 +89,7 @@ DXGI = {
  'IDXGIAdapter1': dict(DXGIOBJ, EnumOutputs='adp_EnumOutputs',GetDesc='adp_GetDesc',GetDesc1='adp_GetDesc1',
    CheckInterfaceSupport='adp_CheckInterfaceSupport',GetParent='adp_GetParent'),
  'IDXGIOutput': dict(DXGIOBJ, GetDesc='out_GetDesc',GetDisplayModeList='out_GetDisplayModeList',
-   FindClosestMatchingMode='out_FindClosestMatchingMode',WaitForVBlank='out_ok1',TakeOwnership='out_ok2',
+   FindClosestMatchingMode='out_FindClosestMatchingMode',WaitForVBlank='out_ok1',TakeOwnership='out_ok3',
    ReleaseOwnership='out_ok1',GetGammaControlCapabilities='out_fail2',SetGammaControl='out_fail2',GetGammaControl='out_fail2',
    SetDisplaySurface='out_fail2',GetDisplaySurfaceData='out_fail2',GetFrameStatistics='out_fail2'),
  'IDXGIDevice': dict(DXGIOBJ, GetParent='dxgidev_GetParent',GetAdapter='dxgidev_GetAdapter'),

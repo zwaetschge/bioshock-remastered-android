@@ -240,6 +240,15 @@ static uint32_t build_dxbc(uint8_t *out, uint32_t prog_type,
 #define IMM4()                     (2u | (4u<<12))
 
 typedef struct { uint32_t w[256]; uint32_t n; } sh_buf;
+
+/* The Steam build's 2D shaders add a `Brightness` constant (cb0) to the colour; the GOG build
+   (VC++ 2012 exe) has the older HLSL without it, never fills cb0 and binds no constant buffer for
+   PSMain/PSMainColorFill, so the add read whatever was bound: black Bink movies, a white menu
+   backdrop, white letterbox bars. Set from the HLSL source by bsr_shim_D3DCompile. */
+static int g_hlsl_brightness = 1;
+/* `add_sat dst, src, Brightness`: the operand is cb0[0].<c> (3 dwords) or l(0.0) (2 dwords). */
+static uint32_t brightness_len(void) { return g_hlsl_brightness ? 3u : 2u; }
+
 static void sh_init(sh_buf *b, uint32_t prog_type) {
     b->w[0] = (prog_type << 16) | 0x40u;
     b->w[1] = 0;
@@ -248,6 +257,10 @@ static void sh_init(sh_buf *b, uint32_t prog_type) {
 static void sh_u(sh_buf *b, uint32_t v) { if (b->n < 256) b->w[b->n++] = v; }
 static void sh_f(sh_buf *b, float f) { uint32_t u; memcpy(&u, &f, 4); sh_u(b, u); }
 static void sh_end(sh_buf *b) { sh_u(b, TOK(OP_RET, 1, 0)); b->w[1] = b->n; }
+static void sh_brightness(sh_buf *b, uint32_t swz) {
+    if (g_hlsl_brightness) { sh_u(b, SRC_CB(swz)); sh_u(b, 0); sh_u(b, 0); }
+    else { sh_u(b, 1u | (4u << 12)); sh_f(b, 0.0f); }
+}
 
 /* 1. VSMain */
 static uint32_t emit_VSMain(uint8_t *out) {
@@ -299,10 +312,10 @@ static uint32_t emit_PSMain(uint8_t *out) {
     sh_u(&s, SRC_REG(1, SWIZ(0,1,0,0))); sh_u(&s, 1);
     sh_u(&s, REG_T(SWIZ_XYZW)); sh_u(&s, 0);
     sh_u(&s, REG_S()); sh_u(&s, 0);
-    sh_u(&s, TOK_SAT(OP_ADD, 8, 0));
+    sh_u(&s, TOK_SAT(OP_ADD, 5 + brightness_len(), 0));
     sh_u(&s, DST_REG(2, 0x7)); sh_u(&s, 0);
     sh_u(&s, SRC_REG(0, SWIZ(0,1,2,0))); sh_u(&s, 0);
-    sh_u(&s, SRC_CB(SWIZ_XXXX)); sh_u(&s, 0); sh_u(&s, 0);
+    sh_brightness(&s, SWIZ_XXXX);
     sh_u(&s, TOK(OP_MOV, 5, 0));
     sh_u(&s, DST_REG(2, 0x8)); sh_u(&s, 0);
     sh_u(&s, SRC_REG(0, SWIZ_WWWW)); sh_u(&s, 0);
@@ -400,10 +413,10 @@ static uint32_t emit_PSMainBitmapFill(uint8_t *out) {
     sh_u(&s, SRC_REG(0, SWIZ_XYZW)); sh_u(&s, 0);
     sh_u(&s, SRC_REG(1, SWIZ_XYZW)); sh_u(&s, 2);
     sh_u(&s, SRC_REG(1, SWIZ_XYZW)); sh_u(&s, 3);
-    sh_u(&s, TOK_SAT(OP_ADD, 8, 0));
+    sh_u(&s, TOK_SAT(OP_ADD, 5 + brightness_len(), 0));
     sh_u(&s, DST_REG(2, 0x7)); sh_u(&s, 0);
     sh_u(&s, SRC_REG(0, SWIZ(0,1,2,0))); sh_u(&s, 0);
-    sh_u(&s, SRC_CB(SWIZ_ZZZZ)); sh_u(&s, 0); sh_u(&s, 0);
+    sh_brightness(&s, SWIZ_ZZZZ);
     sh_u(&s, TOK(OP_MOV, 5, 0));
     sh_u(&s, DST_REG(2, 0x8)); sh_u(&s, 0);
     sh_u(&s, SRC_REG(0, SWIZ_WWWW)); sh_u(&s, 0);
@@ -451,10 +464,10 @@ static uint32_t emit_PSMainColorFill(uint8_t *out) {
     sh_u(&s, TOK(OP_DCL_CB, 4, 0)); sh_u(&s, DCL_CB_OP()); sh_u(&s, 0); sh_u(&s, 1);
     sh_u(&s, TOK(OP_DCL_IN_PS, 3, 2)); sh_u(&s, DST_REG(1, 0xF)); sh_u(&s, 1);
     sh_u(&s, TOK(OP_DCL_OUT, 3, 0)); sh_u(&s, DST_REG(2, 0xF)); sh_u(&s, 0);
-    sh_u(&s, TOK_SAT(OP_ADD, 8, 0));
+    sh_u(&s, TOK_SAT(OP_ADD, 5 + brightness_len(), 0));
     sh_u(&s, DST_REG(2, 0x7)); sh_u(&s, 0);
     sh_u(&s, SRC_REG(1, SWIZ(0,1,2,0))); sh_u(&s, 1);
-    sh_u(&s, SRC_CB(SWIZ_XXXX)); sh_u(&s, 0); sh_u(&s, 0);
+    sh_brightness(&s, SWIZ_XXXX);
     sh_u(&s, TOK(OP_MOV, 5, 0));
     sh_u(&s, DST_REG(2, 0x8)); sh_u(&s, 0);
     sh_u(&s, SRC_REG(1, SWIZ_WWWW)); sh_u(&s, 1);
@@ -469,6 +482,17 @@ void bsr_shim_D3DCompile(void) {
     if (ppErr) wr32(ppErr, 0);
     uint8_t dxbc[2048];
     uint32_t sz = 0;
+    {
+        /* D3DCompile(pSrcData, SrcDataSize, ...): look for the Brightness constant in the HLSL */
+        uint32_t src = ARG(0), len = ARG(1);
+        int found = 0;
+        if (src && len > 10 && len < (1u << 20)) {
+            const char *h = (const char *)G2H(src);
+            for (uint32_t i = 0; i + 10 <= len && !found; i++)
+                if (h[i] == 'B' && !memcmp(h + i, "Brightness", 10)) found = 1;
+        }
+        g_hlsl_brightness = found;
+    }
     if (entry) {
         if (!strcmp(entry, "VSMain")) sz = emit_VSMain(dxbc);
         else if (!strcmp(entry, "PSMain")) sz = emit_PSMain(dxbc);
@@ -480,7 +504,8 @@ void bsr_shim_D3DCompile(void) {
     if (sz > 0) {
         uint32_t blob = make_blob(dxbc, sz);
         if (ppCode) wr32(ppCode, blob);
-        TM_INFO("D3DCompile(%s, %s) -> OK (%u bytes DXBC)", entry ? entry : "?", target ? target : "?", sz);
+        TM_INFO("D3DCompile(%s, %s) -> OK (%u bytes DXBC%s)", entry ? entry : "?", target ? target : "?", sz,
+                g_hlsl_brightness ? "" : ", HLSL without Brightness");
         RET(0, 11);
     }
     TM_WARN("D3DCompile(entry=%s, target=%s, size=%u) -> E_FAIL", entry ? entry : "?", target ? target : "?", ARG(1));

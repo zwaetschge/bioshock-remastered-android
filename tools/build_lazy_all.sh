@@ -62,6 +62,27 @@ if [ -d "$BD/adrenotools" ]; then
       -o "$ROOT/android/app/src/main/jniLibs/arm64-v8a/$h" "$SRC"
   done
 fi
+# Optional frame generation engine (lsfg-vk, MIT), loaded by framegen.cpp only when the user provides Lossless.dll
+FG="$ROOT/work/build-framegen"
+$CMAKE -S "$ROOT/third_party/lsfg-vk-android" -B "$FG" -G Ninja \
+  -DCMAKE_MAKE_PROGRAM="$NINJA" \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_PLATFORM=android-29 \
+  -DANDROID_STL=c++_static \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLSFGVK_ANDROID_WINE=ON \
+  -DVOLK_STATIC_DEFINES=VK_USE_PLATFORM_ANDROID_KHR \
+  -DCMAKE_CXX_FLAGS="-DVK_USE_PLATFORM_ANDROID_KHR" \
+  -DCMAKE_C_FLAGS="-DVK_USE_PLATFORM_ANDROID_KHR" \
+  -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+$NINJA -C "$FG" -j "$JOBS" lsfg-vk
+"$LLVM_BIN/llvm-strip" --strip-unneeded \
+  -o "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libbsrframegen.so" "$FG/liblsfg-vk.so"
+for s in layer_vkGetInstanceProcAddr layer_vkGetDeviceProcAddr; do
+  "$LLVM_BIN/llvm-nm" -D --defined-only "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libbsrframegen.so" | grep -q " $s$" \
+    || { echo "FAIL: $s missing from libbsrframegen.so"; exit 1; }
+done
 # Clean-room & packaging gates: 0 lifted symbols, 16-KiB PT_LOAD, no Turnip bundled
 LIFTED=$("$LLVM_BIN/llvm-nm" -D "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libbioshockremastered.so" 2>/dev/null | grep -cE " sub_[0-9A-Fa-f]+$| func_[0-9A-Fa-f]+$" || true)
 echo "Gate check: lifted symbols in Lazy APK = $LIFTED"

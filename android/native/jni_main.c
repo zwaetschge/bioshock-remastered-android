@@ -51,8 +51,35 @@ void tm_dxvk_log(int level, const char *line) {
     }
 }
 
+static void log_host_addr(const char *what, uintptr_t a) {
+    Dl_info di; memset(&di, 0, sizeof di);
+    if (a && dladdr((void *)a, &di) && di.dli_fname) {
+        const char *base = strrchr(di.dli_fname, '/');
+        TM_ERR("host %s %p = %s+%#lx (nearest exported symbol %s+%#lx)", what, (void *)a, base ? base + 1 : di.dli_fname,
+               (unsigned long)(a - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?",
+               di.dli_saddr ? (unsigned long)(a - (uintptr_t)di.dli_saddr) : 0ul);
+    } else {
+        uintptr_t start = 0;
+        uint32_t gva = a ? ac_jit_guest_for_host(a, &start) : 0;
+        if (gva) {
+            TM_ERR("host %s %p in JIT code: compiled guest function %08X + host offset %#lx", what, (void *)a, gva,
+                   (unsigned long)(a - start));
+            /* the arm64 words around it (24 before, 4 after), to read the faulting access */
+            char words[24 * 9 + 8 * 9 + 8]; int n = 0;
+            const uint32_t *w = (const uint32_t *)(a & ~(uintptr_t)3);
+            for (int i = -24; i <= 4; i++) {
+                if ((uintptr_t)(w + i) < start) continue;
+                n += snprintf(words + n, sizeof words - n, i == 0 ? " [%08x]" : " %08x", w[i]);
+                if (n > (int)sizeof words - 12) break;
+            }
+            TM_ERR("host %s code:%s", what, words);
+        }
+        else
+            TM_ERR("host %s %p (JIT code or anonymous memory)", what, (void *)a);
+    }
+}
+
 static void on_signal(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
     uintptr_t a = (uintptr_t)si->si_addr, b = (uintptr_t)g_mem_base;
     char msg[256];
     uint32_t fn = tm_cpu_bound() ? g_cur_func : 0;
@@ -62,6 +89,18 @@ static void on_signal(int sig, siginfo_t *si, void *uc) {
         snprintf(msg, sizeof msg, "signal %d at host address %p in guest function %08X", sig, si->si_addr, fn);
     status_sink(msg);
     TM_ERR("CRASH: %s", msg);
+#if defined(__aarch64__)
+    if (uc) {
+        ucontext_t *u = (ucontext_t *)uc;
+        log_host_addr("pc", (uintptr_t)u->uc_mcontext.pc);
+        log_host_addr("lr", (uintptr_t)u->uc_mcontext.regs[30]);
+        TM_ERR("host x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx sp=%llx",
+               (unsigned long long)u->uc_mcontext.regs[0], (unsigned long long)u->uc_mcontext.regs[1],
+               (unsigned long long)u->uc_mcontext.regs[2], (unsigned long long)u->uc_mcontext.regs[3],
+               (unsigned long long)u->uc_mcontext.regs[4], (unsigned long long)u->uc_mcontext.regs[5],
+               (unsigned long long)u->uc_mcontext.sp);
+    }
+#endif
     tm_dump_state(msg);
     sleep(30);
     _exit(128 + sig);
@@ -75,7 +114,37 @@ static void fatal_hold(const char *why) {
 extern const char *acGetVulkanDriverSummary(void);
 extern void acLoadCustomVulkanDriver(const char *tempDir);
 extern void acMarkVulkanBootOk(void);
+extern void acLoadFrameGen(const char *userDir, const char *tempDir);
 void tm_user32_set_screen(int w, int h);
+
+/* Settings that outlive a launch: <user dir>/env.txt, one NAME=VALUE per line ('#' starts a
+ * comment). Read in nativeStart before anything looks at the environment, so that a switch of
+ * the runtime or of the JIT (TM_PARALLEL_JIT, AC_JIT_STRONGMEM, BSR_LANG, ...) can be kept on a
+ * device without an intent extra on every start. A line of the file wins over the launcher and
+ * over the "env" extra. */
+static char g_env_file_note[512];
+static void load_env_file(const char *user_dir) {
+    char ep[1100]; snprintf(ep, sizeof ep, "%s/env.txt", user_dir);
+    FILE *f = fopen(ep, "r");
+    if (!f) return;
+    char line[1024]; size_t used = 0; int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *k = line;
+        while (*k == ' ' || *k == '\t') k++;
+        char *e = k + strlen(k);
+        while (e > k && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        if (!*k || *k == '#') continue;
+        char *eq = strchr(k, '=');
+        if (!eq || eq == k) continue;
+        *eq = 0;
+        setenv(k, eq + 1, 1);
+        __android_log_print(ANDROID_LOG_INFO, "BioShockRemastered", "env.txt %s=%s", k, eq + 1);
+        int w = snprintf(g_env_file_note + used, sizeof g_env_file_note - used, "%s%s=%s", n ? " " : "", k, eq + 1);
+        if (w > 0 && (size_t)w < sizeof g_env_file_note - used) used += (size_t)w;
+        n++;
+    }
+    fclose(f);
+}
 
 static void *boot(void *arg) {
     (void)arg;
@@ -124,6 +193,7 @@ static void *boot(void *arg) {
     char lp[1100]; snprintf(lp, sizeof lp, "%s/bioshockremastered.log", g_paths[2]);
     g_logfile = fopen(lp, "w");
     TM_INFO("%s", acGetVulkanDriverSummary());
+    if (g_env_file_note[0]) TM_INFO("env.txt: %s", g_env_file_note);
     int r = tm_run(g_paths[0]);
     tm_status("Guest entry returned %d", r);
     TM_INFO("Guest entry returned %d — exiting cleanly for restart", r);
@@ -145,6 +215,7 @@ JNIEXPORT void JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeStart(
         snprintf(g_paths[i], 1024, "%s", u);
         (*env)->ReleaseStringUTFChars(env, s[i], u);
     }
+    load_env_file(g_paths[2]);
     const char *er = getenv("BSR_RES");
     if (er && *er) {
         int rw = 0, rh = 0;
@@ -177,6 +248,7 @@ JNIEXPORT void JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeStart(
         char ep[1100]; snprintf(ep, sizeof ep, "%s/stderr.log", g_paths[2]);
         if (freopen(ep, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     }
+    acLoadFrameGen(g_paths[2], g_paths[3]);
     tm_log_sink = log_sink;
     tm_status_sink = status_sink;
     rumble_init(env, c);
@@ -237,6 +309,12 @@ JNIEXPORT void JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeSetSur
     }
     tm_wsi_set_window(w);
     if (w) ANativeWindow_release(w);
+}
+
+int tm_saves_written(void);
+JNIEXPORT jint JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeSavesWritten(JNIEnv *env, jclass c) {
+    (void)env; (void)c;
+    return tm_saves_written();
 }
 
 JNIEXPORT jint JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativePresentCount(JNIEnv *env, jclass c) {

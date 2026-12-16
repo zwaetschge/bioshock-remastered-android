@@ -47,6 +47,7 @@ static inline void wr8(uint32_t va, uint8_t v)   { *(uint8_t *)G2H(va) = v; }
 #define TM_HMOD_BASE       0x7F000000u   /* synthetic HMODULEs of shim modules   */
 
 void     tm_add_override(uint32_t va, recomp_shim_t fn);   /* host replacement for one guest function (indirect calls) */
+void     tm_add_override_lockfree(uint32_t va, recomp_shim_t fn);   /* same, runs without the machine lock */
 void     tm_free_region(recomp_func_t fn);        /* run fn outside the machine lock (see parallel.c) */
 int      tm_diag_on(void);                         /* TM_FRAME_LOG=<ms>: long-frame diagnostics */
 void     tm_diag_add(int kind, uint64_t ns);       /* 0 machine wait, 1 file reads (per thread) */
@@ -185,6 +186,7 @@ typedef struct tm_thread tm_thread;
 tm_thread *tm_thread_self(void);
 uint32_t   tm_thread_teb(void);
 uint32_t   tm_thread_id(void);
+void       tm_thread_set_host_name(uint32_t tid, const char *name);
 uint32_t   tm_get_last_error(void);
 void       tm_set_last_error(uint32_t e);
 /* Create the TEB, stack and static TLS for the calling host thread. */
@@ -253,15 +255,25 @@ void tm_sync_unlock(void);
 void tm_sync_broadcast(void);
 void tm_sync_wake(const void *key);                 /* wake waiters of one object (NULL: all) */
 int  tm_sync_wait_keys(const void *const *keys, int nkeys, uint32_t ms_deadline_rel, uint64_t start_ns);
+const void *tm_sync_take_pulse(void);               /* after a wait: the event whose PulseEvent or SetEvent released it */
+void tm_sync_set_wait_all(int all);                 /* before a wait on kernel objects */
+void tm_event_set(tm_object *o);                    /* SetEvent: releases the waiters present, see core.c */
 /* wait on cv with ms timeout (0xFFFFFFFF = infinite); returns 0 on timeout */
 int  tm_sync_wait(uint32_t ms_deadline_rel, uint64_t start_ns);
 uint64_t tm_now_ns(void);
+uint64_t tm_now_ns_fast(void);
+void tm_guest_bt(char *out, size_t cap);                  /* k32_core.c, diagnostics */
+void tm_eventlog(const char *what, uint32_t h, int info);   /* k32_core.c, TM_WAIT_LOG */
 uint32_t tm_guest_tick_ms(void);                  /* the guest's GetTickCount clock (message and input timestamps) */
 
 /* input.c: platform input state (fed by the platform layer). */
 void tm_input_init(void);
 void tm_input_pad(int connected, uint32_t buttons, int lt, int rt, int lx, int ly, int rx, int ry);
 void tm_input_key(int vk, int down);
+void tm_apply_pokes(uint32_t base, uint32_t size);   /* BSR_POKE (diagnostics) */
+void tm_native_zlib_install(uint32_t image_base);    /* native_zlib.c */
+void tm_native_hot_install(uint32_t image_base);     /* native_hot.c */
+void tm_restore_interrupted_saves(void);             /* k32_file.c */
 int  tm_input_pad_get(uint8_t *xinput_state16);
 void tm_input_pad_slot(int pad, int connected, uint32_t buttons, int lt, int rt, int lx, int ly, int rx, int ry);
 int  tm_input_pad_get_slot(int pad, uint8_t *xinput_state16);

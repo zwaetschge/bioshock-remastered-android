@@ -1194,6 +1194,46 @@ static void shim_SteamGameServer_BSecure(void) { RETC(0); }
 static void shim_SteamGameServer_GetHSteamUser(void) { RETC(1); }
 static void shim_SteamGameServer_GetSteamID(void) { RETC64(0x0110000100000001ull); }
 
+/* ---------------------------------------------------------------- GOG build: common.dll + Galaxy.dll
+ * The GOG BioshockHD.exe takes its Steam API (SteamAPI_Init, SteamUser(), SteamApps(), ...) from
+ * GOG's common.dll, which the JIT runs as a lifted module (it sits next to the exe). Its methods
+ * read state it builds itself; GOG Galaxy is only reached through the Galaxy.dll imports below,
+ * and every Galaxy interface call of common.dll is guarded by a "signed in" flag that stays
+ * false because SteamAPI_Init is replaced (no Galaxy sign-in, no 10 s wait for it). What is left:
+ * ProcessData (called unguarded), and Apps()->GetCurrentGameLanguage for the game language. */
+static void gog_galaxy_void(void) { RETC(0); }
+static void gog_galaxy_null(void) { RETC(0); }
+/* IApps slot 2: const char *GetCurrentGameLanguage(ProductID) - thiscall, 64-bit argument. */
+static void gog_apps_language(void) {
+    static uint32_t s = 0;
+    if (!s) {
+        const char *lang = getenv("BSR_LANG");
+        s = tm_gstrdup((lang && *lang) ? lang : "english");
+    }
+    RET(s, 2);
+}
+static void gog_galaxy_Apps(void) {
+    static uint32_t obj = 0;
+    if (!obj) {
+        const int idx[] = { 2 };
+        const tm_shim_fn fn[] = { gog_apps_language };
+        obj = make_filled_iface("galaxy_apps.iface", 8, idx, fn, 1);
+    }
+    RETC(obj);
+}
+static void gog_SteamAPI_Init(void) {
+    TM_INFO("[steam] common.dll SteamAPI_Init() -> 1 (GOG build, Galaxy offline)");
+    RETC(1);
+}
+/* Called once the lifted modules are in: a host shim registered now wins over the lifted export. */
+void tm_after_lifted_modules(void) {
+    if (!tm_module_handle("common.dll")) return;
+    static const tm_shim_def post[] = {
+        { "common.dll", "SteamAPI_Init", gog_SteamAPI_Init },
+    };
+    tm_register_shims(post, sizeof post / sizeof post[0]);
+}
+
 /* ---------------------------------------------------------------- OLEAUT32 ordinals */
 static void shim_oleaut_SysAllocString(void) {
     uint32_t src = ARG(0);
@@ -1229,6 +1269,15 @@ static const tm_shim_def bsi_shims[] = {
     TM_SHIM("steam_api.dll", SteamGameServer_BSecure),
     TM_SHIM("steam_api.dll", SteamGameServer_GetHSteamUser),
     TM_SHIM("steam_api.dll", SteamGameServer_GetSteamID),
+    /* Galaxy.dll, as imported by GOG's common.dll */
+    { "galaxy.dll", "?ProcessData@api@galaxy@@YAXXZ", gog_galaxy_void },
+    { "galaxy.dll", "?Init@api@galaxy@@YAXABUInitOptions@12@@Z", gog_galaxy_void },
+    { "galaxy.dll", "?Shutdown@api@galaxy@@YAXXZ", gog_galaxy_void },
+    { "galaxy.dll", "?Apps@api@galaxy@@YAPAVIApps@12@XZ", gog_galaxy_Apps },
+    { "galaxy.dll", "?User@api@galaxy@@YAPAVIUser@12@XZ", gog_galaxy_null },
+    { "galaxy.dll", "?Stats@api@galaxy@@YAPAVIStats@12@XZ", gog_galaxy_null },
+    { "galaxy.dll", "?Friends@api@galaxy@@YAPAVIFriends@12@XZ", gog_galaxy_null },
+    { "galaxy.dll", "?ListenerRegistrar@api@galaxy@@YAPAVIListenerRegistrar@12@XZ", gog_galaxy_null },
 
     /* MSVCP140.dll (all 33 imports) */
     TM_SHIM("msvcp140.dll", _Mtx_init_in_situ),

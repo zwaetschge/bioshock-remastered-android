@@ -87,11 +87,25 @@ void tm_user32_post_input(uint32_t msg, uint32_t wp, uint32_t lp) {
     q_post(h, msg, wp, lp);
 }
 
+/* A window procedure is ordinary game code: with the parallel JIT it must run like the rest of the
+ * guest, outside the machine lock that the calling shim (DispatchMessage, SendMessage) took. BioShock
+ * runs QuickSave / QuickLoad from WM_KEYDOWN: they start the "Flash Progress" thread and spin on a
+ * critical section it owns, while that thread waits for the machine lock - a deadlock. */
+extern int tm_machine_held(void);
+extern int tm_parallel_jit_enabled(void);
+uint32_t tm_call_wndproc(uint32_t proc, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    int held = tm_parallel_jit_enabled() && tm_machine_held();
+    if (held) tm_machine_unlock();
+    uint32_t r = tm_call_guest(proc, 4, hwnd, msg, wp, lp);
+    if (held && !tm_machine_held()) tm_machine_lock();
+    return r;
+}
+
 static uint32_t send_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     tm_window *w = win_get(hwnd);
     if (!w || !w->wndproc) return 0;
     TM_TRACE("SendMessage %08X msg %04X wp %08X lp %08X", hwnd, msg, wp, lp);
-    return tm_call_guest(w->wndproc, 4, hwnd, msg, wp, lp);
+    return tm_call_wndproc(w->wndproc, hwnd, msg, wp, lp);
 }
 
 /* ------------------------------------------------------------ classes */
@@ -284,7 +298,7 @@ static void shim_DispatchMessageW(void) {
             RET(r, 1);
         }
     }
-    if (msg == WM_TIMER && lp) RET(tm_call_guest(lp, 4, hwnd, msg, wp, tm_guest_tick_ms()), 1);
+    if (msg == WM_TIMER && lp) RET(tm_call_wndproc(lp, hwnd, msg, wp, tm_guest_tick_ms()), 1);
     RET(send_msg(hwnd, msg, wp, lp), 1);
 }
 static void shim_PostQuitMessage(void) { g_quit_posted = 1; g_quit_code = ARG(0); RET(0, 1); }

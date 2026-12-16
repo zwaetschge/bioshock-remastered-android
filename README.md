@@ -40,6 +40,26 @@ Install the APK, open the launcher, and import your legal PC installation of **B
 2. **Import ZIP** (streaming ZIP/ZIP64 extractor — works with 23+ GB archives)
 3. **Direct Copy / SD Card** — copy the game folder into `/Android/data/ch.plum.bioshockremastered/files/BioShockRemastered/` on internal storage or your microSD card (auto-detected on launch).
 
+## GOG Edition
+
+The GOG release of `BioshockHD.exe` is built with Visual C++ 2012 and imports GOG's `common.dll` instead of `steam_api.dll`. Import it like the Steam release. `MSVCP110.dll` from the Visual C++ 2012 x86 runtime must be next to the exe.
+
+## Settings File (`env.txt`)
+
+`<user dir>/env.txt` holds one `NAME=VALUE` per line and is read at every start.
+
+| Name | Values | Effect |
+|---|---|---|
+| `BSR_LANG` | `english`, `french`, `german`, ... | language reported to the game (GOG) |
+| `AC_JIT_STRONGMEM` | `0`, `1`, `2` | x86 memory ordering for parallel guest threads (default `2` in parallel mode) |
+| `BSR_TOUCH_ALPHA` | `10`..`100` | opacity of the touch controls, percent |
+| `BSR_FX` | `<sharpen> <deband> <vibrance> <curve>` | optional final image pass, e.g. `50 60 15 10`; off without it |
+| `BSR_FRAMEGEN` | `0`, `2`..`4` | frame generation multiplier; off by default |
+| `BSR_FRAMEGEN_FLOW` | `0.25`..`1.00` | size of the motion search; smaller is faster (default `0.70`) |
+| `BSR_FRAMEGEN_FAST` | `0`, `1` | lighter variant of the shaders (default `1`) |
+
+Frame generation uses the open source `lsfg-vk` engine and needs your own `Lossless.dll` from *Lossless Scaling* (paid, on Steam), copied to `<user dir>/Lossless.dll`. The file is never bundled or downloaded. On an Adreno 740 at 2522x1080 with the GPU capped at 550 MHz, `BSR_FRAMEGEN_FAST=0` with `BSR_FRAMEGEN_FLOW=0.45` showed about 54 fps (27 rendered) in a heavy scene.
+
 ## Building
 
 ```bash

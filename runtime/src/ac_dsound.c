@@ -135,6 +135,8 @@ static void gains(const ds_buffer *b, float *gl, float *gr) {
     if (*gr > g) *gr = g;
 }
 
+static int output_xruns(void);     /* underruns of the output stream since it was opened (0 where unknown) */
+
 static void mix(float *out, uint32_t frames) {
     memset(out, 0, sizeof(float) * 2 * frames);
     uint32_t events[64]; int nev = 0;
@@ -188,7 +190,7 @@ static void mix(float *out, uint32_t frames) {
     frames_total += frames;
     if (stats && frames_total >= next_report) {
         next_report += MIX_RATE * 10ull;
-        TM_INFO("DirectSound: %d buffers playing, mix peak %.3f (last 10 s)", active, peak);
+        TM_INFO("DirectSound: %d buffers playing, mix peak %.3f (last 10 s), output underruns %d", active, peak, output_xruns());
         peak = 0;
     }
     /* Soft limiter above 0.85: transparent below threshold, prevents harsh hard-clipping buzz
@@ -235,6 +237,7 @@ static volatile int g_aa_use_none;
 static volatile uint64_t g_aa_last_cb;
 static volatile uint64_t g_aa_cb_count;
 static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+static int output_xruns(void) { AAudioStream *s = g_aa; return s ? (int)AAudioStream_getXRunCount(s) : 0; }
 static aaudio_data_callback_result_t aa_cb(AAudioStream *s, void *u, void *data, int32_t frames) {
     (void)s; (void)u;
     g_aa_last_cb = now_ns();
@@ -344,6 +347,7 @@ static int start_output(void) {
     return 1;                                            /* the game always gets a working device */
 }
 #else
+static int output_xruns(void) { return 0; }
 static void *timer_main(void *arg) {
     (void)arg;
     float buf[960];
